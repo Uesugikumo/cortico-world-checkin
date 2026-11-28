@@ -61,8 +61,8 @@ export function isSelfApp(proc: string): boolean {
   return SELF_PROCS.has(normalizeProc(proc));
 }
 
-/** 采一次前台窗口；非 Windows 或读不到时返回 null。 */
-export function sampleForeground(): Promise<Sample | null> {
+/** 采一次前台窗口；非 Windows 或读不到时返回 null，并通过可选 onWarn 汇报失败原因。 */
+export function sampleForeground(onWarn?: (message: string) => void): Promise<Sample | null> {
   if (process.platform !== 'win32') return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile(
@@ -71,22 +71,26 @@ export function sampleForeground(): Promise<Sample | null> {
       { windowsHide: true, timeout: TIMEOUT_MS, maxBuffer: 512 * 1024 },
       (err, stdout) => {
         if (err) {
+          onWarn?.(`foreground probe failed: ${err.message}`);
           resolve(null);
           return;
         }
-        resolve(parseSample(stdout));
+        resolve(parseSample(stdout, onWarn));
       },
     );
   });
 }
 
-function parseSample(out: string): Sample | null {
+function parseSample(out: string, onWarn?: (message: string) => void): Sample | null {
   const line = out
     .trim()
     .split(/\r?\n/)
     .filter((row) => row.trim().startsWith('{'))
     .pop();
-  if (!line) return null;
+  if (!line) {
+    onWarn?.('foreground probe returned no JSON payload');
+    return null;
+  }
   try {
     const raw = JSON.parse(line) as { proc?: unknown; title?: unknown; idleMs?: unknown };
     return {
@@ -95,7 +99,8 @@ function parseSample(out: string): Sample | null {
       title: typeof raw.title === 'string' ? raw.title : '',
       idleMs: typeof raw.idleMs === 'number' && Number.isFinite(raw.idleMs) ? Math.max(0, raw.idleMs) : 0,
     };
-  } catch {
+  } catch (err) {
+    onWarn?.(`foreground probe JSON parse failed: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }

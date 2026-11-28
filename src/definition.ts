@@ -1,11 +1,15 @@
 import type { WorldDefinition } from 'cortico/world.ts';
-import { CHECKIN_DEFAULTS, type CheckinConfigSection } from './config.ts';
+import { CHECKIN_DEFAULTS, type PerceptionV2Config } from './config.ts';
 import { CheckinWorld } from './world.ts';
 
-export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
+export const CHECKIN: WorldDefinition<PerceptionV2Config> = {
   id: 'checkin',
   label: 'Where Are You',
-  defaults: () => ({ ...CHECKIN_DEFAULTS }),
+  defaults: () => ({
+    ...CHECKIN_DEFAULTS,
+    privacyAppDenylist: [...CHECKIN_DEFAULTS.privacyAppDenylist],
+    tier4CameraUrls: [...CHECKIN_DEFAULTS.tier4CameraUrls],
+  }),
   /**
    * 自描述（契约 v6）。给人和扩展市场看，不进提示词；
    * 内容与 world.ts 的 tools() 保持一致。
@@ -77,18 +81,58 @@ export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
         summary: '往心事本里写一条',
         description:
           '往《心事.md》里写一条：答的是哪个问题、答了什么，今天有没有冒出新问题。醒来时写，一天一条就够。' +
-          '太短、或者跟上一模一样会被拒收——那是为了逼自己说点这次真的想到的；' +
-          '真什么都没想出来，就写「今天没想法」，这句不算太短，连着写也不会被拒。',
+          '尽量写下真实想法（哪怕简短，或延续前几天的思考也可以）；仅拒绝空白内容。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: {
             question: { type: 'string', description: '答的是哪一句问题（照抄），或者「今天在想……」' },
-            answer: { type: 'string', description: '认真答的那一段，别糊弄；太短会被拒收（「今天没想法」除外）' },
+            answer: { type: 'string', description: '写下真实的想法（不能为空白）' },
             fresh: { type: 'string', description: '顺带冒出来的新问题，一句；没有就不填' },
           },
           required: ['answer'],
         },
+      },
+      {
+        name: 'perception_status',
+        tags: ['read'],
+        summary: '查看多设备在线与当前状态',
+        description: '查看多设备在线与当前状态。',
+        parameters: { type: 'object', additionalProperties: false, properties: {} },
+      },
+      {
+        name: 'perception_page_text',
+        tags: ['read'],
+        summary: '查看当前允许的设备页面文字摘要',
+        description: '查看当前允许的设备页面文字摘要。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            deviceId: { type: 'string', description: '可选设备编号' },
+          },
+        },
+      },
+      {
+        name: 'perception_set_tier',
+        tags: ['write'],
+        summary: '按用户要求设置全局感知层级 1–4',
+        description: '按用户要求设置全局感知层级 1–4。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            tier: { type: 'integer', enum: [1, 2, 3, 4] },
+          },
+          required: ['tier'],
+        },
+      },
+      {
+        name: 'perception_context',
+        tags: ['read'],
+        summary: '查看当前可用的简短感知上下文',
+        description: '查看当前可用的简短感知上下文。',
+        parameters: { type: 'object', additionalProperties: false, properties: {} },
       },
     ],
     events: [

@@ -1,11 +1,11 @@
-﻿# 给 Uesugikumo 的 v2 交接
+# 给 Uesugikumo 的 v2 交接
 
 这套扩展先服务 **CooDock 手机和多设备内部信息整理**：L1 汇总在线、前台应用、使用时长与亮屏节奏；L2 在授权后整理可见页面文字；L3 才是屏幕画面；L4 只是默认关闭、与硬件解耦的外部语音/说话人/摄像头插件接口，不假定用户有摄像头或麦克风。层级是上限，单设备权限、隐私名单和安静时段仍须由采集与 hub 策略执行。页面文字必须先清洗、去重、脱敏，再送入 bridge。
 
 ## 模块地图
 
 - `src/perception/types.ts`：跨轨共享结构；`policy.ts`、`hub.ts`、`usage-tracker.ts`、`context-builder.ts`、`ingest-server.ts` 分别负责权限、状态、统计、上下文和接入。
-- `src/mobile/`：CooDock 协议、文字整理和手机接入；`src/collectors/`、`src/agent/`：电脑采集与远端代理。
+- `src/mobile/`：CooDock 协议、文字整理和手机接入；`src/collectors/`、`src/agent/`：电脑采集、默认关闭的 SnowLuma QQ 只读采集器（详见 `docs/SNOWLUMA_COLLECTOR.md`）与远端代理。
 - `src/external/`：外部提供者契约、注册表和 HTTP 参考适配器。
 - `src/perception/config-ext.ts`、`tools-ext.ts`、`integration-bridge.ts`：配置增量、四个工具和与其他轨解耦的桥；`dist/webui-v2.js`：独立面板模块。
 

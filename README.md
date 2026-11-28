@@ -328,6 +328,10 @@ pnpm add cortico-world-checkin
 Coopanion 自己的窗口（`Coopanion` / `Cortico`）直接跳过、不算进活跃时长，
 两次采样之间切走又切回来的过程看不见——所以「连续 90 分钟」是采样意义上的连续，不是精确的窗口历史。
 
+## 渐进感知与 SnowLuma QQ 采集器（v2，可选）
+
+除上述原版 Windows 桌宠能力外，v2 扩展提供四级渐进多设备感知（L1–L4）与 CooDock 手机端桥接，并附带一个默认关闭、本地只读的 SnowLuma QQ 群聊采集器（支持主人锚点切片、敏感内容脱敏与远端 Agent CLI 上报）。详见 [`docs/SNOWLUMA_COLLECTOR.md`](docs/SNOWLUMA_COLLECTOR.md) 与 [`docs/HANDOFF_TO_AUTHOR.md`](docs/HANDOFF_TO_AUTHOR.md)。
+
 ## License
 
 MIT

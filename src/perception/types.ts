@@ -246,6 +246,7 @@ export interface PerceptionDiagnostics {
   desktopPageTextEnabled?: boolean;
   desktopScreenCaptureEnabled?: boolean;
   tier4ExternalEnabled?: boolean;
+  snowlumaPerceptionEnabled?: boolean;
   blockingReasons: string[];
   collectorErrors?: CollectorErrorRecord[];
 }

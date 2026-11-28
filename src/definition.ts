@@ -9,6 +9,8 @@ export const CHECKIN: WorldDefinition<PerceptionV2Config> = {
     ...CHECKIN_DEFAULTS,
     privacyAppDenylist: [...CHECKIN_DEFAULTS.privacyAppDenylist],
     tier4CameraUrls: [...CHECKIN_DEFAULTS.tier4CameraUrls],
+    snowlumaGroupAllowlist: [...CHECKIN_DEFAULTS.snowlumaGroupAllowlist],
+    snowlumaGroupDenylist: [...CHECKIN_DEFAULTS.snowlumaGroupDenylist],
   }),
   /**
    * 自描述（契约 v6）。给人和扩展市场看，不进提示词；

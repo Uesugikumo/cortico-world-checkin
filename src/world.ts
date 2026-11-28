@@ -14,6 +14,7 @@ import {
   type PerceptionV2Config,
 } from './config.ts';
 import { LinuxCollector } from './collectors/linux-collector.ts';
+import { SnowLumaCollector } from './collectors/snowluma-collector.ts';
 import { CollectorHealthTracker, WindowsCollector } from './collectors/windows-collector.ts';
 import { HttpAudioTranscriptAdapter, HttpDiarizationAdapter } from './external/audio-adapter.ts';
 import { HttpCameraFeedAdapter } from './external/camera-adapter.ts';
@@ -175,6 +176,11 @@ export class CheckinWorld implements World {
   private ingestListenAddress: { address: string; port: number } | null = null;
   private externalSlots: ExternalSlotStatus[] = [];
   private lastDesktopPageTextAt = 0;
+  private snowlumaCollector: SnowLumaCollector | null = null;
+  private snowlumaConfigKey = '';
+  private snowlumaTimer: ReturnType<typeof setTimeout> | null = null;
+  private snowlumaLastPageHash: string | null = null;
+  private snowlumaPolling = false;
   private host: WorldHost | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private pokeTimer: ReturnType<typeof setInterval> | null = null;
@@ -404,6 +410,143 @@ export class CheckinWorld implements World {
     return this.cfg.tier4ExternalEnabled === true && this.perceptionTier() >= 4;
   }
 
+  private snowlumaDir(): string {
+    return typeof this.cfg.snowlumaDir === 'string' ? this.cfg.snowlumaDir.trim() : '';
+  }
+
+  private snowlumaPollMs(): number {
+    const raw = Number(this.cfg.snowlumaPollSeconds ?? PERCEPTION_V2_DEFAULTS.snowlumaPollSeconds);
+    const sec = Number.isFinite(raw) && raw >= 5 ? Math.min(3600, Math.floor(raw)) : PERCEPTION_V2_DEFAULTS.snowlumaPollSeconds;
+    return sec * 1000;
+  }
+
+  private snowlumaStringList(raw: unknown): string[] {
+    return Array.isArray(raw) ? raw.map((v) => String(v).trim()).filter(Boolean) : [];
+  }
+
+  private ensureSnowLumaCollector(): SnowLumaCollector | null {
+    const dir = this.snowlumaDir();
+    if (this.cfg.snowlumaPerceptionEnabled !== true || !dir) {
+      this.snowlumaCollector = null;
+      this.snowlumaConfigKey = '';
+      this.snowlumaLastPageHash = null;
+      return null;
+    }
+    const ownerUin = typeof this.cfg.snowlumaOwnerUin === 'string' ? this.cfg.snowlumaOwnerUin.trim() : '';
+    const windowMinutes = Number(this.cfg.snowlumaWindowMinutes ?? PERCEPTION_V2_DEFAULTS.snowlumaWindowMinutes);
+    const beforeCount = Number(this.cfg.snowlumaBeforeCount ?? PERCEPTION_V2_DEFAULTS.snowlumaBeforeCount);
+    const afterCount = Number(this.cfg.snowlumaAfterCount ?? PERCEPTION_V2_DEFAULTS.snowlumaAfterCount);
+    const includePrivate = this.cfg.snowlumaIncludePrivate === true;
+    const groupAllowlist = this.snowlumaStringList(this.cfg.snowlumaGroupAllowlist);
+    const groupDenylist = this.snowlumaStringList(this.cfg.snowlumaGroupDenylist);
+    const maxChars = this.desktopPageTextMaxChars();
+    const redactionLevel = this.redactionLevel();
+    const key = JSON.stringify([
+      dir,
+      ownerUin,
+      windowMinutes,
+      beforeCount,
+      afterCount,
+      includePrivate,
+      groupAllowlist,
+      groupDenylist,
+      maxChars,
+      redactionLevel,
+      this.timezone,
+    ]);
+    if (this.snowlumaCollector && this.snowlumaConfigKey === key) {
+      return this.snowlumaCollector;
+    }
+    this.snowlumaCollector = new SnowLumaCollector({
+      snowlumaDir: dir,
+      ownerUin: ownerUin || undefined,
+      windowMinutes: Number.isFinite(windowMinutes) ? windowMinutes : PERCEPTION_V2_DEFAULTS.snowlumaWindowMinutes,
+      beforeCount: Number.isFinite(beforeCount) ? beforeCount : PERCEPTION_V2_DEFAULTS.snowlumaBeforeCount,
+      afterCount: Number.isFinite(afterCount) ? afterCount : PERCEPTION_V2_DEFAULTS.snowlumaAfterCount,
+      includePrivate,
+      groupAllowlist,
+      groupDenylist,
+      maxChars,
+      redactionLevel,
+      timezone: this.timezone,
+      onWarn: (source, message) => this.host?.log.warn(`checkin: ${source}: ${message}`),
+    });
+    this.snowlumaConfigKey = key;
+    this.snowlumaLastPageHash = null;
+    return this.snowlumaCollector;
+  }
+
+  /** 对外与测试可用：主动执行一次本地 SnowLuma 只读采样并镜像到 PerceptionHub。 */
+  async pollSnowLumaOnce(): Promise<boolean> {
+    this.syncPerceptionPolicy();
+    const collector = this.ensureSnowLumaCollector();
+    if (!collector || this.snowlumaPolling) return false;
+    this.snowlumaPolling = true;
+    try {
+      const activity = await collector.sampleActivity();
+      if (!activity) return false;
+      this.perceptionHub.registerDevice({
+        deviceId: collector.deviceId,
+        name: collector.deviceName,
+        platform: collector.platform,
+        capabilities: ['presence', 'app_usage', 'page_text'],
+        maxTier: 2,
+        locationHint: 'qq-snowluma',
+        agentVersion: '2',
+        lastSeenAt: activity.at,
+        online: true,
+      });
+      this.perceptionHub.ingestActivity(activity);
+      if (this.perceptionTier() >= 2) {
+        const page = await collector.capturePageText(this.desktopPageTextMaxChars(), this.redactionLevel());
+        if (page && page.contentHash !== this.snowlumaLastPageHash) {
+          if (this.perceptionHub.ingestPageText(page)) {
+            this.snowlumaLastPageHash = page.contentHash;
+          }
+        }
+      } else {
+        this.snowlumaLastPageHash = null;
+      }
+      return true;
+    } finally {
+      this.snowlumaPolling = false;
+    }
+  }
+
+  private syncSnowLumaPolling(): void {
+    if (!this.host || this.cfg.snowlumaPerceptionEnabled !== true || !this.snowlumaDir()) {
+      this.stopSnowLumaPoll();
+      return;
+    }
+    if (!this.snowlumaTimer) {
+      this.scheduleSnowLumaPoll(Math.min(2000, this.snowlumaPollMs()));
+    }
+  }
+
+  private scheduleSnowLumaPoll(delayMs: number): void {
+    if (this.snowlumaTimer) clearTimeout(this.snowlumaTimer);
+    this.snowlumaTimer = setTimeout(() => {
+      this.snowlumaTimer = null;
+      void this.pollSnowLumaOnce()
+        .catch((err) => {
+          this.collectorHealth.record('snowluma-poll', err);
+        })
+        .finally(() => {
+          if (this.host && this.cfg.snowlumaPerceptionEnabled === true && this.snowlumaDir()) {
+            this.scheduleSnowLumaPoll(this.snowlumaPollMs());
+          }
+        });
+    }, delayMs);
+    this.snowlumaTimer.unref?.();
+  }
+
+  private stopSnowLumaPoll(): void {
+    if (this.snowlumaTimer) {
+      clearTimeout(this.snowlumaTimer);
+      this.snowlumaTimer = null;
+    }
+  }
+
   private policySignature(now: number): string {
     return JSON.stringify([
       this.perceptionPolicy.config.globalMaxTier,
@@ -413,6 +556,8 @@ export class CheckinWorld implements World {
       this.perceptionPolicy.config.privacyDefaultPasswordManagers !== false,
       this.perceptionPolicy.config.privacyAppDenylist ?? [],
       this.cfg.mobilePerceptionEnabled !== false,
+      this.cfg.snowlumaPerceptionEnabled === true,
+      this.snowlumaDir(),
     ]);
   }
 
@@ -430,8 +575,12 @@ export class CheckinWorld implements World {
     const sig = this.policySignature(now);
     if (this.lastPolicySignature && sig !== this.lastPolicySignature) {
       this.coodockBridge.invalidate();
+      this.snowlumaLastPageHash = null;
     }
     this.lastPolicySignature = sig;
+    if (this.host) {
+      this.syncSnowLumaPolling();
+    }
   }
 
   private buildDiagnostics(snapshot: PresenceSnapshot, now: number): PerceptionDiagnostics {
@@ -443,6 +592,7 @@ export class CheckinWorld implements World {
     const desktopPageTextEnabled = this.cfg.desktopPageTextEnabled === true;
     const desktopScreenCaptureEnabled = this.cfg.desktopScreenCaptureEnabled === true;
     const tier4ExternalEnabled = this.cfg.tier4ExternalEnabled === true;
+    const snowlumaPerceptionEnabled = this.cfg.snowlumaPerceptionEnabled === true;
     const tier = snapshot.globalMaxTier;
     const blockingReasons: string[] = [];
     if (perceptionQuietActive && perceptionQuietWindow) {
@@ -463,11 +613,15 @@ export class CheckinWorld implements World {
     if (tier >= 4 && !tier4ExternalEnabled) {
       blockingReasons.push('L4 外部感知插件总开关（tier4ExternalEnabled）未开启');
     }
+    if (snowlumaPerceptionEnabled && !this.snowlumaDir()) {
+      blockingReasons.push('SnowLuma 感知已开启但未配置目录（snowlumaDir）');
+    }
     const localHealth =
       this.localCollector && 'getHealth' in this.localCollector && typeof (this.localCollector as { getHealth?: unknown }).getHealth === 'function'
         ? (this.localCollector as { getHealth: () => Array<{ source: string; message: string; at: number; count: number }> }).getHealth()
         : [];
-    const collectorErrors = [...this.collectorHealth.snapshot(), ...localHealth];
+    const snowlumaHealth = this.snowlumaCollector ? this.snowlumaCollector.getHealth() : [];
+    const collectorErrors = [...this.collectorHealth.snapshot(), ...localHealth, ...snowlumaHealth];
     return {
       perceptionQuietActive,
       perceptionQuietWindow,
@@ -476,6 +630,7 @@ export class CheckinWorld implements World {
       desktopPageTextEnabled,
       desktopScreenCaptureEnabled,
       tier4ExternalEnabled,
+      snowlumaPerceptionEnabled,
       blockingReasons,
       ...(collectorErrors.length ? { collectorErrors } : {}),
     };
@@ -886,6 +1041,7 @@ export class CheckinWorld implements World {
       clearTimeout(this.petTimer);
       this.petTimer = null;
     }
+    this.stopSnowLumaPoll();
     this.disarmTimers();
     if (this.ingestServer) {
       try {

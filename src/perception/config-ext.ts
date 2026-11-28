@@ -1,4 +1,4 @@
-﻿import type { CheckinConfigSection } from '../config.ts';
+import type { CheckinConfigSection } from '../config.ts';
 import type { PerceptionTier, RedactionLevel } from './types.ts';
 import type { ConfigGroup } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
@@ -24,6 +24,16 @@ export interface PerceptionV2Config extends CheckinConfigSection {
   tier4AsrUrl: string;
   tier4DiarizationUrl: string;
   tier4CameraUrls: string[];
+  snowlumaPerceptionEnabled: boolean;
+  snowlumaDir: string;
+  snowlumaOwnerUin: string;
+  snowlumaPollSeconds: number;
+  snowlumaWindowMinutes: number;
+  snowlumaBeforeCount: number;
+  snowlumaAfterCount: number;
+  snowlumaIncludePrivate: boolean;
+  snowlumaGroupAllowlist: string[];
+  snowlumaGroupDenylist: string[];
 }
 
 export const PERCEPTION_V2_DEFAULTS = {
@@ -38,6 +48,16 @@ export const PERCEPTION_V2_DEFAULTS = {
   redactionLevel: 'standard' as RedactionLevel,
   tier4ExternalEnabled: false,
   tier4AsrUrl: '', tier4DiarizationUrl: '', tier4CameraUrls: [] as string[],
+  snowlumaPerceptionEnabled: false,
+  snowlumaDir: '',
+  snowlumaOwnerUin: '',
+  snowlumaPollSeconds: 30,
+  snowlumaWindowMinutes: 60,
+  snowlumaBeforeCount: 4,
+  snowlumaAfterCount: 4,
+  snowlumaIncludePrivate: false,
+  snowlumaGroupAllowlist: [] as string[],
+  snowlumaGroupDenylist: [] as string[],
 };
 
 /** Same owner and fully qualified keys as the v0.4.0 settings groups. */
@@ -68,6 +88,16 @@ export function perceptionConfigGroups(language: Language): ConfigGroup[] {
         'worlds.checkin.tier4AsrUrl': { type: 'string', title: label('语音转写地址', 'ASR URL') },
         'worlds.checkin.tier4DiarizationUrl': { type: 'string', title: label('说话人分离地址', 'Diarization URL') },
         'worlds.checkin.tier4CameraUrls': { type: 'array', items: { type: 'string' }, title: label('摄像头地址', 'Camera URLs') },
+        'worlds.checkin.snowlumaPerceptionEnabled': { type: 'boolean', title: label('SnowLuma QQ 群聊感知（本地只读）', 'SnowLuma QQ chat perception (local read-only)'), 'x-hot': true },
+        'worlds.checkin.snowlumaDir': { type: 'string', title: label('SnowLuma 数据根目录', 'SnowLuma root directory'), 'x-hot': true },
+        'worlds.checkin.snowlumaOwnerUin': { type: 'string', title: label('SnowLuma 主人 QQ 号（留空自动读配置）', 'SnowLuma owner UIN (blank to auto-read)'), 'x-hot': true },
+        'worlds.checkin.snowlumaPollSeconds': { type: 'integer', minimum: 5, maximum: 3600, title: label('SnowLuma 轮询间隔（秒）', 'SnowLuma poll interval (seconds)'), 'x-hot': true },
+        'worlds.checkin.snowlumaWindowMinutes': { type: 'integer', minimum: 1, maximum: 1440, title: label('SnowLuma 回看时间窗（分钟）', 'SnowLuma lookback window (minutes)'), 'x-hot': true },
+        'worlds.checkin.snowlumaBeforeCount': { type: 'integer', minimum: 0, maximum: 30, title: label('锚点前保留条数', 'Messages before owner anchor'), 'x-hot': true },
+        'worlds.checkin.snowlumaAfterCount': { type: 'integer', minimum: 0, maximum: 30, title: label('锚点后保留条数', 'Messages after owner anchor'), 'x-hot': true },
+        'worlds.checkin.snowlumaIncludePrivate': { type: 'boolean', title: label('SnowLuma 包含私聊消息', 'SnowLuma include private messages'), 'x-hot': true },
+        'worlds.checkin.snowlumaGroupAllowlist': { type: 'array', items: { type: 'string' }, title: label('SnowLuma 群白名单（留空全部）', 'SnowLuma group allowlist (blank for all)'), 'x-hot': true },
+        'worlds.checkin.snowlumaGroupDenylist': { type: 'array', items: { type: 'string' }, title: label('SnowLuma 群排除名单', 'SnowLuma group denylist'), 'x-hot': true },
       } },
   }];
 }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -45,11 +45,30 @@ const MAX_SOFT_AT = 64;
 
 export class ThreadStore {
   private readonly file: string;
+  private readonly warn?: (message: string) => void;
   private state: State;
+  private corruptOnLoad = false;
+  private persisted = true;
+  private lastSaveError: string | null = null;
 
-  constructor(file: string) {
+  constructor(file: string, warn?: (message: string) => void) {
     this.file = file;
-    this.state = load(file);
+    this.warn = warn;
+    const loaded = load(file, warn);
+    this.state = loaded.state;
+    this.corruptOnLoad = loaded.corrupt;
+    if (loaded.error) {
+      this.persisted = false;
+      this.lastSaveError = loaded.error;
+    }
+  }
+
+  isPersisted(): boolean {
+    return this.persisted;
+  }
+
+  lastError(): string | null {
+    return this.lastSaveError;
   }
 
   pending(): Thread[] {
@@ -162,14 +181,31 @@ export class ThreadStore {
     this.save();
   }
 
-  save(): void {
+  save(): boolean {
     try {
       mkdirSync(dirname(this.file), { recursive: true });
+      if (this.corruptOnLoad && existsSync(this.file) && statSync(this.file).isFile()) {
+        const backup = `${this.file}.corrupt-${Date.now()}`;
+        try {
+          renameSync(this.file, backup);
+          this.warn?.(`checkin: 已备份损坏的跟进文件到 ${backup}`);
+        } catch (bakErr) {
+          this.warn?.(`checkin: 备份损坏的跟进文件失败：${errMsg(bakErr)}`);
+        }
+        this.corruptOnLoad = false;
+      }
       const tmp = `${this.file}.tmp`;
       writeFileSync(tmp, `${JSON.stringify(this.state, null, 2)}\n`, 'utf8');
       renameSync(tmp, this.file);
-    } catch {
-      // 落盘失败不该把 World 带崩；内存里的记录继续用
+      this.persisted = true;
+      this.lastSaveError = null;
+      return true;
+    } catch (err) {
+      // 落盘失败不把 World 带崩，但必须显式标记未持久化并告警
+      this.persisted = false;
+      this.lastSaveError = errMsg(err);
+      this.warn?.(`checkin: 保存跟进文件失败（${this.file}）：${this.lastSaveError}`);
+      return false;
     }
   }
 
@@ -181,10 +217,18 @@ export class ThreadStore {
   }
 }
 
-function load(file: string): State {
+function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT');
+}
+
+function load(file: string, warn?: (message: string) => void): { state: State; corrupt: boolean; error: string | null } {
   try {
-    if (!existsSync(file)) return structuredClone(EMPTY);
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<State>;
+    const text = readFileSync(file, 'utf8');
+    const raw = JSON.parse(text) as Partial<State>;
     const threads = Array.isArray(raw.threads)
       ? raw.threads
           .filter((t): t is Thread => !!t && typeof t === 'object' && typeof (t as Thread).id === 'string')
@@ -199,19 +243,28 @@ function load(file: string): State {
       : [];
     const soft = raw.soft && typeof raw.soft === 'object' ? raw.soft : EMPTY.soft;
     return {
-      version: 1,
-      threads,
-      soft: {
-        day: typeof soft.day === 'string' ? soft.day : '',
-        count: Number.isFinite(soft.count) ? soft.count : 0,
-        lastAt: Number.isFinite(soft.lastAt) ? soft.lastAt : 0,
-        ignored: Number.isFinite(soft.ignored) ? soft.ignored : 0,
-        at: Array.isArray(soft.at)
-          ? soft.at.filter((t): t is number => Number.isFinite(t)).slice(-MAX_SOFT_AT)
-          : [],
+      state: {
+        version: 1,
+        threads,
+        soft: {
+          day: typeof soft.day === 'string' ? soft.day : '',
+          count: Number.isFinite(soft.count) ? soft.count : 0,
+          lastAt: Number.isFinite(soft.lastAt) ? soft.lastAt : 0,
+          ignored: Number.isFinite(soft.ignored) ? soft.ignored : 0,
+          at: Array.isArray(soft.at)
+            ? soft.at.filter((t): t is number => Number.isFinite(t)).slice(-MAX_SOFT_AT)
+            : [],
+        },
       },
+      corrupt: false,
+      error: null,
     };
-  } catch {
-    return structuredClone(EMPTY);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { state: structuredClone(EMPTY), corrupt: false, error: null };
+    }
+    const detail = errMsg(err);
+    warn?.(`checkin: 读取跟进文件失败（${file}），已回落空状态并将在下次写入前备份原文件：${detail}`);
+    return { state: structuredClone(EMPTY), corrupt: true, error: detail };
   }
 }

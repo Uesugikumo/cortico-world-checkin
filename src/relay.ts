@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts';
 import type { CheckinConfigSection } from './config.ts';
 
@@ -19,20 +19,27 @@ const MAX_PER_PUMP = 200;
 /** 攒着还没发出去的最多几条，超了丢最老的，免得网断了攒成山 */
 const MAX_PENDING = 40;
 const SEND_TIMEOUT_MS = 5_000;
-/** 同一句话这么久之内不重复发（防止游标回退时补发一遍） */
+/** 同一事件 ID/游标这么久之内不重复发（防止游标回退时补发同一事件，但不拦截真实的重复发言） */
 const DEDUPE_MS = 10 * 60_000;
 /** 攒了这么久还没发出去的就丢了，人也早回来了 */
 const STALE_PENDING_MS = 6 * 3_600_000;
 /** 「没找到发给谁」这类没法做事的原因，最多这么频繁地念一次 */
 const WARN_EVERY_MS = 10 * 60_000;
-/** 最近发过的几句话，只在内存与状态文件里，不落正文以外的内容 */
-const RECENT_MAX = 12;
+/** 最近发过的事件 ID 上限，只在内存与状态文件里 */
+const RECENT_MAX = 64;
 
-/** `【动作】` / `<表情>` 这类标记不进正文，抄过去也没意义 */
-const MARK_RE = /【[^】]{0,40}】|<[^<>]{0,40}>/g;
+/** 仅移除协议明确定义的动作/表情标签，不误伤正文中的【会议通知】或 <T> / 比较表达式 */
+const PROTOCOL_ACTION_TAG_RE =
+  /【(?:动作|表情|情绪|姿态|动画|音效|语音)\s*[:：=][^】]{0,60}】|<(?:action|motion|expr|expression|emotion|pose|anim|mood|sfx|voice)\s*[:=][^<>]{0,60}>/gi;
 
 interface Pending {
+  eventId?: string;
   text: string;
+  at: number;
+}
+
+interface RecentEvent {
+  id: string;
   at: number;
 }
 
@@ -40,40 +47,60 @@ interface RelayState {
   /** 读到哪个游标了；null = 还没初始化（从「现在」开始，不补历史） */
   cursor: number | null;
   pending: Pending[];
-  recent: Pending[];
+  recentIds: RecentEvent[];
   /** 上一次认到的私聊号；事件库里暂时翻不到时拿它顶上 */
   target?: string;
 }
 
 function emptyState(): RelayState {
-  return { cursor: null, pending: [], recent: [] };
+  return { cursor: null, pending: [], recentIds: [] };
 }
 
-function loadState(file: string): RelayState {
-  if (!existsSync(file)) return emptyState();
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT');
+}
+
+function loadState(file: string, warn: (message: string) => void): { state: RelayState; corrupt: boolean } {
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<RelayState>;
     return {
-      cursor: typeof raw.cursor === 'number' ? raw.cursor : null,
-      pending: Array.isArray(raw.pending) ? raw.pending.filter(isPending) : [],
-      recent: Array.isArray(raw.recent) ? raw.recent.filter(isPending) : [],
-      target: typeof raw.target === 'string' && raw.target ? raw.target : undefined,
+      state: {
+        cursor: typeof raw.cursor === 'number' ? raw.cursor : null,
+        pending: Array.isArray(raw.pending) ? raw.pending.filter(isPending) : [],
+        recentIds: Array.isArray(raw.recentIds) ? raw.recentIds.filter(isRecentEvent) : [],
+        target: typeof raw.target === 'string' && raw.target ? raw.target : undefined,
+      },
+      corrupt: false,
     };
-  } catch {
-    // 状态文件坏了就当第一次跑：宁可漏掉几句，也不要一直发重复的
-    return emptyState();
+  } catch (err) {
+    if (isEnoent(err)) return { state: emptyState(), corrupt: false };
+    warn(`checkin: 读取转 QQ 状态文件失败（${file}），已重置并将在下次保存前备份原文件：${msg(err)}`);
+    return { state: emptyState(), corrupt: true };
   }
 }
 
 function isPending(x: unknown): x is Pending {
   const p = x as Pending | null;
-  return !!p && typeof p.text === 'string' && typeof p.at === 'number';
+  return !!p && typeof p.text === 'string' && typeof p.at === 'number' && (p.eventId === undefined || typeof p.eventId === 'string');
 }
 
-/** 只留下能当一句话发出去的东西。 */
-function cleanText(raw: string): string {
+function isRecentEvent(x: unknown): x is RecentEvent {
+  const r = x as RecentEvent | null;
+  return !!r && typeof r.id === 'string' && r.id.length > 0 && typeof r.at === 'number';
+}
+
+function eventKey(e: EventEnvelope): string | null {
+  const rec = e as unknown as { id?: unknown; cursor?: unknown; ts?: unknown };
+  if (typeof rec.id === 'string' && rec.id.trim()) return `id:${rec.id.trim()}`;
+  if (typeof rec.cursor === 'number' && Number.isFinite(rec.cursor)) return `cursor:${rec.cursor}`;
+  if (typeof rec.ts === 'string' && rec.ts.trim()) return `ts:${rec.ts.trim()}`;
+  return null;
+}
+
+/** 仅移除协议明确定义的动作/表情标签，保留正常正文中的【…】与<…>。 */
+export function cleanRelayText(raw: string): string {
   return raw
-    .replace(MARK_RE, '')
+    .replace(PROTOCOL_ACTION_TAG_RE, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -89,14 +116,22 @@ function cleanText(raw: string): string {
  */
 export class QqRelay {
   private state: RelayState;
+  private corruptOnLoad = false;
   private lastWarnAt = 0;
   private lastWarn = '';
 
+  private readonly file: string;
+  private readonly warn: (message: string) => void;
+
   constructor(
-    private readonly file: string,
-    private readonly warn: (message: string) => void,
+    file: string,
+    warn: (message: string) => void,
   ) {
-    this.state = loadState(file);
+    this.file = file;
+    this.warn = warn;
+    const loaded = loadState(file, warn);
+    this.state = loaded.state;
+    this.corruptOnLoad = loaded.corrupt;
   }
 
   /** 两个开关任意一个开着才算「要抄」。 */
@@ -104,13 +139,25 @@ export class QqRelay {
     return cfg.relayAlways === true || cfg.relayAway === true;
   }
 
-  save(): void {
+  save(): boolean {
     try {
+      if (this.corruptOnLoad && existsSync(this.file) && statSync(this.file).isFile()) {
+        const backup = `${this.file}.corrupt-${Date.now()}`;
+        try {
+          renameSync(this.file, backup);
+          this.warn(`checkin: 已备份损坏的转 QQ 状态文件到 ${backup}`);
+        } catch (bakErr) {
+          this.warn(`checkin: 备份损坏的转 QQ 状态文件失败：${msg(bakErr)}`);
+        }
+        this.corruptOnLoad = false;
+      }
       const tmp = `${this.file}.tmp`;
       writeFileSync(tmp, JSON.stringify(this.state), 'utf8');
       renameSync(tmp, this.file);
+      return true;
     } catch (err) {
       this.warn(`checkin: 转 QQ 的游标没存下来：${msg(err)}`);
+      return false;
     }
   }
 
@@ -174,17 +221,19 @@ export class QqRelay {
     await this.flush(api, String(cfg.relayToken ?? '').trim(), target, now);
   }
 
-  /** 把一条事件里该抄的话收进队列。 */
+  /** 把一条事件里该抄的话收进队列（按事件 ID/游标去重，保留真实的重复发言）。 */
   private collect(e: EventEnvelope, now: number): void {
     if (e.type !== SELF_TYPE) return;
     const meta = e.meta as { kind?: unknown } | undefined;
     if (meta?.kind !== 'say') return;
-    const text = cleanText(typeof e.text === 'string' ? e.text : '');
+    const text = cleanRelayText(typeof e.text === 'string' ? e.text : '');
     if (!text) return;
-    // 同一句话刚发过、或者正排在队里，就不再收一遍（防游标回退 / 一次读完两条一样的）
-    if (this.state.pending.some((p) => p.text === text)) return;
-    if (this.state.recent.some((r) => r.text === text && now - r.at < DEDUPE_MS)) return;
-    this.state.pending.push({ text, at: now });
+    const key = eventKey(e);
+    if (key) {
+      if (this.state.pending.some((p) => p.eventId === key)) return;
+      if (this.state.recentIds.some((r) => r.id === key && now - r.at < DEDUPE_MS)) return;
+    }
+    this.state.pending.push({ ...(key ? { eventId: key } : {}), text, at: now });
     if (this.state.pending.length > MAX_PENDING) {
       const dropped = this.state.pending.splice(0, this.state.pending.length - MAX_PENDING);
       this.warn(`checkin: 转 QQ 的队列满了，丢了 ${dropped.length} 条旧的`);
@@ -208,8 +257,12 @@ export class QqRelay {
         break;
       }
       this.state.pending.shift();
-      this.state.recent.push({ text: head.text, at: now });
-      if (this.state.recent.length > RECENT_MAX) this.state.recent.splice(0, this.state.recent.length - RECENT_MAX);
+      if (head.eventId) {
+        this.state.recentIds.push({ id: head.eventId, at: now });
+        if (this.state.recentIds.length > RECENT_MAX) {
+          this.state.recentIds.splice(0, this.state.recentIds.length - RECENT_MAX);
+        }
+      }
       this.save();
     }
   }

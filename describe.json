@@ -94,7 +94,7 @@
         "write"
       ],
       "summary": "往心事本里写一条",
-      "description": "往《心事.md》里写一条：答的是哪个问题、答了什么，今天有没有冒出新问题。醒来时写，一天一条就够。太短、或者跟上一模一样会被拒收——那是为了逼自己说点这次真的想到的；真什么都没想出来，就写「今天没想法」，这句不算太短，连着写也不会被拒。",
+      "description": "往《心事.md》里写一条：答的是哪个问题、答了什么，今天有没有冒出新问题。醒来时写，一天一条就够。尽量写下真实想法（哪怕简短，或延续前几天的思考也可以）；仅拒绝空白内容。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -105,7 +105,7 @@
           },
           "answer": {
             "type": "string",
-            "description": "认真答的那一段，别糊弄；太短会被拒收（「今天没想法」除外）"
+            "description": "写下真实的想法（不能为空白）"
           },
           "fresh": {
             "type": "string",
@@ -115,6 +115,76 @@
         "required": [
           "answer"
         ]
+      }
+    },
+    {
+      "name": "perception_status",
+      "tags": [
+        "read"
+      ],
+      "summary": "查看多设备在线与当前状态",
+      "description": "查看多设备在线与当前状态。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "name": "perception_page_text",
+      "tags": [
+        "read"
+      ],
+      "summary": "查看当前允许的设备页面文字摘要",
+      "description": "查看当前允许的设备页面文字摘要。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "description": "可选设备编号"
+          }
+        }
+      }
+    },
+    {
+      "name": "perception_set_tier",
+      "tags": [
+        "write"
+      ],
+      "summary": "按用户要求设置全局感知层级 1–4",
+      "description": "按用户要求设置全局感知层级 1–4。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tier": {
+            "type": "integer",
+            "enum": [
+              1,
+              2,
+              3,
+              4
+            ]
+          }
+        },
+        "required": [
+          "tier"
+        ]
+      }
+    },
+    {
+      "name": "perception_context",
+      "tags": [
+        "read"
+      ],
+      "summary": "查看当前可用的简短感知上下文",
+      "description": "查看当前可用的简短感知上下文。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
       }
     }
   ],
@@ -156,7 +226,7 @@
       "key": "worlds.checkin.envPrompt",
       "title": "Where Are You 提示词",
       "role": "envPrompt",
-      "content": "# Where Are You 模块行为守则\n\n这个模块只决定一件事：你什么时候可以说一句。开口的默认出口是桌面气泡（说给 TA 本人听）。\n\n- 当前：本地时间 {{checkin.now}}，安静时段 {{checkin.quiet}}，{{checkin.watch}}，手上挂着 {{checkin.pending}} 条跟进。\n- 安静时段里不主动开口；TA 戳你、摸你不算你主动，可以应一句。\n- 这个模块的账只记在 `checkin_note`；`checkin_activity` 是查看用的，别每轮都念一遍。\n- 说话像旁边的人，别像监控：「这报错你磨了一个多小时了吧」✓；「检测到您已连续使用 120 分钟」✗。\n- 有具体想说的就说，说完就停；真没素材（截图也没看出什么、标题也读不出信息）才可以不吭声——沉默不是默认答案。\n- 截图系统自动带，看懂了照内容说，别逐字念；窗口标题可能涉及隐私，复述只说大意；别在回复里念一串进程名。\n- 这些信息绝不外发、不写进文件。\n"
+      "content": "# Where Are You 模块行为守则\n\n这个模块只决定一件事：你什么时候可以说一句。开口的默认出口是桌面气泡（说给 TA 本人听）。\n\n- 当前：本地时间 {{checkin.now}}，安静时段 {{checkin.quiet}}，{{checkin.watch}}，手上挂着 {{checkin.pending}} 条跟进。\n- 安静时段里不主动开口；TA 戳你、摸你不算你主动，可以应一句。\n- 这个模块的账只记在 `checkin_note`；`checkin_activity` 是查看用的，别每轮都念一遍。\n- 说话像旁边的人，别像监控：「这报错你磨了一个多小时了吧」✓；「检测到您已连续使用 120 分钟」✗。\n- 有具体想说的就说，说完就停；真没素材（截图也没看出什么、标题也读不出信息）才可以不吭声——沉默不是默认答案。\n- 截图系统自动带，看懂了照内容说，别逐字念；窗口标题默认只说大意，除非 TA 明确想逐字讨论；别在回复里念一串进程名。\n- 这些信息默认不主动外发给第三方，也不主动持久化敏感内容；当用户明确要求同步到自己的其他设备、通过已配置通道转发或保存记录时，按用户意图处理。\n"
     }
   ]
 }

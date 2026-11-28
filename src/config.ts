@@ -1,6 +1,8 @@
 import type { ConfigGroup } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { text } from './strings.ts';
+import { PERCEPTION_V2_DEFAULTS, perceptionConfigGroups, type PerceptionV2Config } from './perception/config-ext.ts';
+export { PERCEPTION_V2_DEFAULTS, perceptionConfigGroups, type PerceptionV2Config };
 
 /**
  * World 自有配置默认值；enabled 由部署装配决定。
@@ -64,7 +66,8 @@ export const CHECKIN_DEFAULTS = {
   relayApi: 'http://127.0.0.1:3000',
   /** OneBot HTTP 的 access token；留空 = 不带鉴权 */
   relayToken: '',
-} as const;
+  ...PERCEPTION_V2_DEFAULTS,
+};
 
 /** config.json 的 `worlds.checkin` 节。 */
 export interface CheckinConfigSection {

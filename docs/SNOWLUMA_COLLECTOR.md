@@ -6,7 +6,7 @@
 
 - **默认关闭（Opt-in）**：`worlds.checkin.snowlumaPerceptionEnabled` 默认为 `false`，未主动开启时不会访问任何数据库或启动轮询定时器。
 - **本地只读**：直接以只读方式读取 SnowLuma 的 `data/cortico-native.sqlite`（`events` 表）和 `data/<ownerUin>/snowluma_identity.db`（`groups` 表），不写入事件库、不占 OneBot WebSocket。
-- **主人锚点切片（Owner-Anchor Slicing）**：不是把所有群聊原封不动塞进上下文，而是只保留与主人相关的消息（主人本人发言、被 `@`、被回复，或可选的私聊），并提取前后 `beforeCount` / `afterCount` 条上下文、自动合并重叠区间，同时对未命中群仅保留轻量活跃统计。
+- **主人锚点切片（Owner-Anchor Slicing）**：不是把所有群聊原封不动塞进上下文，而是只保留与主人相关的消息（主人本人发言、被 `@`、被回复，或可选的私聊），默认按**前 40 条、后 10 条**（`beforeCount: 40` / `afterCount: 10`）提取上下文；当多条命中发言的窗口存在重叠或相邻时，直接合并为一段连续上下文（从该段首条命中前 40 条到末条命中后 10 条，不按单条重复展开），未命中群仅保留轻量活跃统计。
 - **敏感内容脱敏与截断**：复用 `mobile/text-organizer.ts` 的脱敏逻辑（支持 `minimal` / `standard` / `strict` 三档），自动屏蔽验证码、密钥/令牌与敏感号段，并遵守字符上限与 `truncated` 标记。
 - **跨平台可用**：支持本地挂载在 `CheckinWorld` 中运行（Windows / Linux / macOS 均可用），也可以通过远端 Agent CLI 独立运行上报到 Hub。
 
@@ -27,8 +27,8 @@
       "snowlumaOwnerUin": "",
       "snowlumaPollSeconds": 30,
       "snowlumaWindowMinutes": 60,
-      "snowlumaBeforeCount": 4,
-      "snowlumaAfterCount": 4,
+      "snowlumaBeforeCount": 40,
+      "snowlumaAfterCount": 10,
       "snowlumaIncludePrivate": false,
       "snowlumaGroupAllowlist": [],
       "snowlumaGroupDenylist": []
@@ -58,8 +58,8 @@ node src/agent/cli.ts \
   --snowluma-dir /path/to/snowluma \
   --owner-uin 10001 \
   --window-minutes 60 \
-  --before-count 4 \
-  --after-count 4
+  --before-count 40 \
+  --after-count 10
 ```
 
 可选标志：

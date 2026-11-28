@@ -240,8 +240,8 @@ export function extractAnchoredChatSlices(
   const ownerUin = normalizeUin(options.ownerUin);
   const nowMs = options.nowMs ?? Date.now();
   const windowMinutes = clampInt(options.windowMinutes, 60, 1, 1440);
-  const beforeCount = clampInt(options.beforeCount, 4, 0, 30);
-  const afterCount = clampInt(options.afterCount, 4, 0, 30);
+  const beforeCount = clampInt(options.beforeCount, 40, 0, 200);
+  const afterCount = clampInt(options.afterCount, 10, 0, 200);
   const afterCursor = clampInt(options.afterCursor, 0, 0, Number.MAX_SAFE_INTEGER);
   const maxGroups = clampInt(options.maxGroups, 8, 1, 50);
   const maxMessageChars = clampInt(options.maxMessageChars, 180, 20, 2000);
@@ -414,7 +414,7 @@ export function buildSnowLumaPageSnapshot(params: {
   timezone?: string;
 }): PageTextSnapshot {
   const capturedAt = params.capturedAt ?? Date.now();
-  const limit = clampInt(params.maxChars, 6000, 1, 50000);
+  const limit = clampInt(params.maxChars, 12000, 1, 50000);
   const redactionLevel: RedactionLevel = params.redactionLevel ?? 'standard';
   const { result } = params;
 
@@ -704,7 +704,7 @@ export class SnowLumaCollector implements ProgressiveCollector {
       platform: this.platform,
       result,
       capturedAt: now,
-      maxChars: maxChars ?? this.options.maxChars ?? 4000,
+      maxChars: maxChars ?? this.options.maxChars ?? 12000,
       redactionLevel: redactionLevel ?? this.options.redactionLevel ?? 'standard',
       timezone: this.options.timezone,
     });

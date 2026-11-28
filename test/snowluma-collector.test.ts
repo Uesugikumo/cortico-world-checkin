@@ -200,6 +200,46 @@ test('extractAnchoredChatSlices slices around owner anchors, merges overlaps, an
   assert.equal(allowedOnlyBeta.activeGroups[0].conversationId, '900002');
 });
 
+test('extractAnchoredChatSlices defaults to before 40 / after 10 and merges overlapping owner clusters without duplication', () => {
+  assert.equal(CHECKIN_DEFAULTS.snowlumaBeforeCount, 40);
+  assert.equal(CHECKIN_DEFAULTS.snowlumaAfterCount, 10);
+
+  const nowMs = Date.parse('2026-11-28T12:00:00Z');
+  const baseSec = Math.floor(nowMs / 1000) - 600;
+  // 160 messages in one group; owner hits at indices 50, 62, 85 (overlapping cluster) and 145 (separate cluster)
+  const hitSet = new Set([50, 62, 85, 145]);
+  const rows: SnowLumaRawEventRow[] = Array.from({ length: 160 }, (_, idx) => ({
+    cursor: idx + 1,
+    body: JSON.stringify({
+      kind: 'group_message',
+      groupId: 900001,
+      senderUin: hitSet.has(idx) ? '10001' : '20001',
+      senderNick: hitSet.has(idx) ? 'Owner' : 'Peer',
+      time: baseSec + idx,
+      elements: [{ type: 'text', text: `msg-${idx}` }],
+    }),
+  }));
+
+  const res = extractAnchoredChatSlices(rows, {
+    ownerUin: '10001',
+    nowMs,
+    windowMinutes: 30,
+  });
+
+  assert.equal(res.slices.length, 1);
+  const slice = res.slices[0];
+  assert.equal(slice.hitCount, 4);
+  assert.equal(slice.ranges.length, 2);
+  // Cluster 1 (hits 50, 62, 85) merges into [50-40, 85+10] = [10..95] (86 unique messages, cursors 11..96)
+  assert.equal(slice.ranges[0][0].cursor, 11);
+  assert.equal(slice.ranges[0].at(-1)?.cursor, 96);
+  assert.equal(slice.ranges[0].length, 86);
+  // Cluster 2 (hit 145) spans [145-40, 145+10] = [105..155] (51 unique messages, cursors 106..156)
+  assert.equal(slice.ranges[1][0].cursor, 106);
+  assert.equal(slice.ranges[1].at(-1)?.cursor, 156);
+  assert.equal(slice.ranges[1].length, 51);
+});
+
 test('buildSnowLumaPageSnapshot redacts OTPs and secrets while respecting maxChars', () => {
   const nowMs = Date.parse('2026-11-28T12:00:00Z');
   const baseSec = Math.floor(nowMs / 1000) - 120;

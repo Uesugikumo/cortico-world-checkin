@@ -33,7 +33,9 @@
     "node": ">=22"
   },
   "os": [
-    "win32"
+    "win32",
+    "linux",
+    "darwin"
   ],
   "main": "./src/index.ts",
   "exports": {
@@ -67,6 +69,10 @@
     "assets",
     "describe.json",
     "README.md",
-    "CHANGELOG.md"
-  ]
+    "CHANGELOG.md",
+    "docs"
+  ],
+  "scripts": {
+    "test": "node --test"
+  }
 }

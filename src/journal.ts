@@ -17,20 +17,15 @@ export const WAKE_LOOKBACK_MS = 90 * 60_000;
 const ROTATE_BYTES = 512 * 1024;
 /** 「醒来时间」最多认这么多个。 */
 export const MAX_WAKE_TIMES = 8;
-/** 回答短于这个字数就不写：挡住「嗯」「还行」这种应付。 */
-const MIN_ANSWER_CHARS = 6;
-/** 提示词里明说可以写的「什么都没想出来」的答案，五个字，不受上面那条管。 */
-const GIVE_UP = '今天没想法';
 /** wake.json 里最多留这么多条记录。 */
 const MAX_FIRED = 200;
 
-/** 是不是那句「今天没想法」（允许带引号、句号、首尾空白）。 */
-function isGiveUp(text: string): boolean {
-  const bare = text
-    .trim()
-    .replace(/^[「『'"“\s]+/, '')
-    .replace(/[\s」』'"”。.．!！?？，,]+$/, '');
-  return bare === GIVE_UP;
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT');
+}
+
+function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** 固定自问。新冒出来的问题写在《心事.md》里，不用改这里。 */
@@ -67,10 +62,17 @@ function emptyBook(): WakeBook {
 }
 
 export class Journal {
+  private readonly dataDir: string;
+  private readonly warn: (message: string) => void;
+  private corruptBook = false;
+
   constructor(
-    private readonly dataDir: string,
-    private readonly warn: (message: string) => void,
-  ) {}
+    dataDir: string,
+    warn: (message: string) => void,
+  ) {
+    this.dataDir = dataDir;
+    this.warn = warn;
+  }
 
   path(): string {
     return journalFile(this.dataDir);
@@ -132,20 +134,12 @@ export class Journal {
   }
 
   /**
-   * 追加一条。太短不写、和上一条一模一样不写——这两条是「别照抄旧条目」
-   * 的唯一硬约束，其余靠提示词。
-   * 例外：「今天没想法」这五个字是提示词里明说可以写的答案，五个字，
-   * 它必须过得了「太短」和「跟上一条一样」这两关，否则提示词自己打自己。
+   * 追加一条。只拒绝空白回答；简短但真实的想法或跨天延续的念头都可以直接写入。
    */
   append(stamp: string, question: string, answer: string, fresh: string): { ok: boolean; text: string } {
     const body = answer.trim();
-    const giveUp = isGiveUp(body);
-    if (!giveUp && body.length < MIN_ANSWER_CHARS) {
-      return { ok: false, text: '太短了，没写。真没想法就写「今天没想法」；有想法就多写一句。' };
-    }
-    const prev = this.last();
-    if (!giveUp && prev && prev.answer.trim() === body) {
-      return { ok: false, text: '这句和上一条一模一样，没写。换点这次真的想到的。' };
+    if (!body) {
+      return { ok: false, text: '内容为空，没写。' };
     }
     try {
       mkdirSync(journalDir(this.dataDir), { recursive: true });
@@ -156,7 +150,7 @@ export class Journal {
       appendFileSync(this.path(), chunk, 'utf8');
       return { ok: true, text: `写进去了（${stamp}）。` };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errMsg(err);
       this.warn(`checkin: 写《心事.md》失败：${msg}`);
       return { ok: false, text: `没写进去：${msg}` };
     }
@@ -165,7 +159,6 @@ export class Journal {
   book(): WakeBook {
     const file = this.bookPath();
     try {
-      if (!existsSync(file)) return emptyBook();
       const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<WakeBook>;
       const fired: Record<string, number> = {};
       if (raw.fired && typeof raw.fired === 'object') {
@@ -173,8 +166,13 @@ export class Journal {
           if (typeof v === 'number' && Number.isFinite(v)) fired[k] = v;
         }
       }
+      this.corruptBook = false;
       return { fired, lastAt: typeof raw.lastAt === 'number' && Number.isFinite(raw.lastAt) ? raw.lastAt : 0 };
-    } catch {
+    } catch (err) {
+      if (!isEnoent(err)) {
+        this.corruptBook = true;
+        this.warn(`checkin: 读取醒来状态文件失败（${file}）：${errMsg(err)}`);
+      }
       return emptyBook();
     }
   }
@@ -189,12 +187,21 @@ export class Journal {
       book.fired = Object.fromEntries(kept.slice(-MAX_FIRED));
       mkdirSync(this.dataDir, { recursive: true });
       const file = this.bookPath();
+      if (this.corruptBook && existsSync(file) && statSync(file).isFile()) {
+        const backup = `${file}.corrupt-${Date.now()}`;
+        try {
+          renameSync(file, backup);
+          this.warn(`checkin: 已备份损坏的醒来状态文件到 ${backup}`);
+        } catch (bakErr) {
+          this.warn(`checkin: 备份损坏的醒来状态文件失败：${errMsg(bakErr)}`);
+        }
+        this.corruptBook = false;
+      }
       const tmp = `${file}.tmp`;
       writeFileSync(tmp, `${JSON.stringify(book, null, 2)}\n`, 'utf8');
       renameSync(tmp, file);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.warn(`checkin: 记醒来状态失败：${msg}`);
+      this.warn(`checkin: 记醒来状态失败：${errMsg(err)}`);
     }
   }
 
@@ -205,9 +212,11 @@ export class Journal {
   private blocks(): { stamp: string; body: string }[] {
     let raw = '';
     try {
-      if (!existsSync(this.path())) return [];
       raw = readFileSync(this.path(), 'utf8');
-    } catch {
+    } catch (err) {
+      if (!isEnoent(err)) {
+        this.warn(`checkin: 读取《心事.md》失败（${this.path()}）：${errMsg(err)}`);
+      }
       return [];
     }
     const out: { stamp: string; body: string }[] = [];
@@ -232,8 +241,9 @@ export class Journal {
       const d = new Date();
       const tag = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
       renameSync(this.path(), join(journalDir(this.dataDir), `心事-${tag}.md`));
-    } catch {
-      // 换名失败就继续往后写，别因为归档把这一条弄丢
+    } catch (err) {
+      // 换名失败仍继续往后写，但必须记录警告避免静默掩盖问题
+      this.warn(`checkin: 归档《心事.md》失败，将继续追加到原文件：${errMsg(err)}`);
     }
   }
 }

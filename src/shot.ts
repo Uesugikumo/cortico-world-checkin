@@ -24,7 +24,11 @@ export const SHOT_QUALITY = 70;
  * `width <= 0` 表示保持原始分辨率；`quality` 取 1–100。
  * 非 Windows、脚本报错、或尺寸离谱时返回 null——搭话照常进行，只是没有图。
  */
-export function captureScreen(width = SHOT_WIDTH, quality = SHOT_QUALITY): Promise<Shot | null> {
+export function captureScreen(
+  width = SHOT_WIDTH,
+  quality = SHOT_QUALITY,
+  onWarn?: (message: string) => void,
+): Promise<Shot | null> {
   if (process.platform !== 'win32') return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile(
@@ -44,6 +48,7 @@ export function captureScreen(width = SHOT_WIDTH, quality = SHOT_QUALITY): Promi
       { windowsHide: true, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
+          onWarn?.(`screen capture failed: ${err.message}`);
           resolve(null);
           return;
         }
@@ -53,12 +58,14 @@ export function captureScreen(width = SHOT_WIDTH, quality = SHOT_QUALITY): Promi
           .filter((row) => row.trim())
           .pop();
         if (!b64) {
+          onWarn?.('screen capture returned empty output');
           resolve(null);
           return;
         }
         const buf = Buffer.from(b64, 'base64');
         // JPEG 的 SOI 标记，顺带挡住 base64 解出来是别的东西的情况
         if (buf.length < 512 || buf.length > MAX_BYTES || buf[0] !== 0xff || buf[1] !== 0xd8) {
+          onWarn?.(`screen capture produced invalid or oversized JPEG (${buf.length} bytes)`);
           resolve(null);
           return;
         }
@@ -73,7 +80,7 @@ export function captureScreen(width = SHOT_WIDTH, quality = SHOT_QUALITY): Promi
  * 只在本机内存里用来判断「画面有没有在变」——不落盘、不进事件、不给模型。
  * 拿不到（非 Windows、锁屏、远程桌面、脚本报错）时返回 null，调用方按「不知道」处理。
  */
-export function capturePrint(): Promise<Uint8Array | null> {
+export function capturePrint(onWarn?: (message: string) => void): Promise<Uint8Array | null> {
   if (process.platform !== 'win32') return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile(
@@ -82,16 +89,19 @@ export function capturePrint(): Promise<Uint8Array | null> {
       { windowsHide: true, timeout: TIMEOUT_MS, maxBuffer: 1024 * 1024 },
       (err, stdout) => {
         if (err) {
+          onWarn?.(`screen print capture failed: ${err.message}`);
           resolve(null);
           return;
         }
         const raw = stdout.trim();
         if (!raw) {
+          onWarn?.('screen print capture returned empty output');
           resolve(null);
           return;
         }
         const parts = raw.split(',');
         if (parts.length !== PRINT_CELLS) {
+          onWarn?.(`screen print returned ${parts.length} cells (expected ${PRINT_CELLS})`);
           resolve(null);
           return;
         }
@@ -99,6 +109,7 @@ export function capturePrint(): Promise<Uint8Array | null> {
         for (let i = 0; i < PRINT_CELLS; i += 1) {
           const n = Number(parts[i]);
           if (!Number.isFinite(n) || n < 0 || n > 255) {
+            onWarn?.(`screen print contained invalid cell value at index ${i}`);
             resolve(null);
             return;
           }

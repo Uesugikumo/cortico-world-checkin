@@ -1,11 +1,45 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, ToolDef, World, WorldHost, WorldLamp, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { briefTitle, isSelfApp, isWatchingVideo, sampleForeground, type Sample } from './activity.ts';
-import { checkinConfigGroups, type CheckinConfigSection } from './config.ts';
+import {
+  checkinConfigGroups,
+  perceptionConfigGroups,
+  PERCEPTION_V2_DEFAULTS,
+  type CheckinConfigSection,
+  type PerceptionV2Config,
+} from './config.ts';
+import { LinuxCollector } from './collectors/linux-collector.ts';
+import { SnowLumaCollector } from './collectors/snowluma-collector.ts';
+import { CollectorHealthTracker, WindowsCollector } from './collectors/windows-collector.ts';
+import { HttpAudioTranscriptAdapter, HttpDiarizationAdapter } from './external/audio-adapter.ts';
+import { HttpCameraFeedAdapter } from './external/camera-adapter.ts';
+import { ExternalSenseRegistry } from './external/registry.ts';
+import { CooDockBridge } from './mobile/coodock-bridge.ts';
+import { buildPerceptionContextPacket } from './perception/context-builder.ts';
+import { PerceptionHub } from './perception/hub.ts';
+import { PerceptionIngestServer } from './perception/ingest-server.ts';
+import {
+  CheckinV2Bridge,
+  formatPerceptionEvent,
+  type ExternalSlotStatus,
+} from './perception/integration-bridge.ts';
+import { PerceptionPolicy } from './perception/policy.ts';
+import { createPerceptionTools } from './perception/tools-ext.ts';
+import type {
+  DevicePlatform,
+  PageTextSnapshot,
+  PerceptionDiagnostics,
+  PerceptionTier,
+  PresenceSnapshot,
+  ProgressiveCollector,
+  RedactionLevel,
+} from './perception/types.ts';
+import { UsageTracker } from './perception/usage-tracker.ts';
 import { capturePrint, captureScreen, changedRatio } from './shot.ts';
 import { Journal, MAX_WAKE_TIMES, QUESTIONS, WAKE_LOOKBACK_MS, WAKE_MIN_GAP_MS, journalFile } from './journal.ts';
 import { QqRelay } from './relay.ts';
@@ -31,8 +65,6 @@ const AWAY_STEP2_MS = 2 * 60_000;
 const AWAY_STEP3_MS = 5 * 60_000;
 /** 挨无视后最多退避到几倍间隔 */
 const IGNORED_MAX = 3;
-/** 「两条之间至少隔多久」填 0 时，退避就没有基数了，用这个兜底 */
-const GAP_FALLBACK_MIN = 5;
 /** 「隔多久看一眼屏幕」的上限（分钟） */
 const LOOK_MAX_MIN = 720;
 /** 「隔多久看一眼屏幕」的默认值：老配置里没有这个键时用 */
@@ -110,7 +142,7 @@ interface Look {
 
 interface Deps {
   dataDir: string;
-  cfg: CheckinConfigSection;
+  cfg: CheckinConfigSection & Partial<PerceptionV2Config>;
   timezone: string;
   /** 写回 config.json（框架的 ctx.persist）；面板上改的那一项要靠它落盘。 */
   persist?: (patch: Record<string, unknown>) => void;
@@ -127,6 +159,28 @@ export class CheckinWorld implements World {
   private readonly relay: QqRelay;
   /** 醒来时翻的心事本（《心事.md》放在数据目录里） */
   private readonly journal: Journal;
+  /** v2 多端渐进感知组件（默认 L1，向下兼容 v0.4.0） */
+  private readonly perceptionPolicy: PerceptionPolicy;
+  private readonly perceptionHub: PerceptionHub;
+  private readonly perceptionBridge: CheckinV2Bridge;
+  private readonly coodockBridge: CooDockBridge;
+  private readonly externalRegistry: ExternalSenseRegistry;
+  private readonly localDeviceId: string;
+  private readonly localCollector: ProgressiveCollector | null;
+  private readonly collectorHealth: CollectorHealthTracker;
+  private readonly usageFile: string;
+  private pendingWarnings: string[] = [];
+  private corruptUsageOnLoad = false;
+  private lastPolicySignature = '';
+  private ingestServer: PerceptionIngestServer | null = null;
+  private ingestListenAddress: { address: string; port: number } | null = null;
+  private externalSlots: ExternalSlotStatus[] = [];
+  private lastDesktopPageTextAt = 0;
+  private snowlumaCollector: SnowLumaCollector | null = null;
+  private snowlumaConfigKey = '';
+  private snowlumaTimer: ReturnType<typeof setTimeout> | null = null;
+  private snowlumaLastPageHash: string | null = null;
+  private snowlumaPolling = false;
   private host: WorldHost | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private pokeTimer: ReturnType<typeof setInterval> | null = null;
@@ -194,13 +248,515 @@ export class CheckinWorld implements World {
   constructor(deps: Deps) {
     this.deps = deps;
     mkdirSync(deps.dataDir, { recursive: true });
-    this.store = new ThreadStore(join(deps.dataDir, 'threads.json'));
-    this.relay = new QqRelay(join(deps.dataDir, 'relay.json'), (m) => this.host?.log.warn(m));
-    this.journal = new Journal(deps.dataDir, (m) => this.host?.log.warn(m));
+    this.collectorHealth = new CollectorHealthTracker((source, message) => this.warn(`checkin[${source}]: ${message}`));
+    this.store = new ThreadStore(join(deps.dataDir, 'threads.json'), (m) => this.warn(m));
+    this.relay = new QqRelay(join(deps.dataDir, 'relay.json'), (m) => this.warn(m));
+    this.journal = new Journal(deps.dataDir, (m) => this.warn(m));
+    this.usageFile = join(deps.dataDir, 'perception-usage.json');
+    this.localDeviceId = `local-${process.platform}-${hostname()}`;
+    const onCollectorWarn = (source: string, message: string) => this.warn(`checkin[${source}]: ${message}`);
+    this.localCollector =
+      process.platform === 'win32'
+        ? new WindowsCollector(this.localDeviceId, hostname(), undefined, onCollectorWarn)
+        : process.platform === 'linux'
+          ? new LinuxCollector(this.localDeviceId, hostname(), undefined, onCollectorWarn)
+          : null;
+    this.perceptionPolicy = new PerceptionPolicy({
+      globalMaxTier: this.perceptionTier(),
+      quietFrom: this.perceptionQuietFrom(),
+      quietTo: this.perceptionQuietTo(),
+      timezone: this.timezone,
+      privacyDefaultPasswordManagers: this.privacyDefaultPasswordManagers(),
+      privacyAppDenylist: this.privacyAppDenylist(),
+    });
+    this.perceptionHub = new PerceptionHub({
+      policy: this.perceptionPolicy,
+      usage: this.loadUsageTracker(),
+    });
+    this.externalRegistry = new ExternalSenseRegistry({
+      tier4Enabled: this.isTier4Active(),
+      onError: (providerId, kind, err) => this.collectorHealth.record(`external:${kind}:${providerId}`, err),
+    });
+    this.configureExternalProviders();
+    this.coodockBridge = new CooDockBridge({
+      maxChars: this.mobilePageTextMaxChars(),
+      redactionLevel: this.redactionLevel(),
+      onActivity: (sample, device) => {
+        if (this.cfg.mobilePerceptionEnabled === false) return false;
+        this.syncPerceptionPolicy();
+        this.perceptionHub.registerDevice(device);
+        this.perceptionHub.ingestActivity(sample);
+        return true;
+      },
+      onPageText: (page, device) => {
+        if (this.cfg.mobilePerceptionEnabled === false) return false;
+        this.syncPerceptionPolicy();
+        this.perceptionHub.registerDevice(device);
+        return this.perceptionHub.ingestPageText(page);
+      },
+      onScreenFrame: (frame, device) => {
+        if (this.cfg.mobilePerceptionEnabled === false) return false;
+        this.syncPerceptionPolicy();
+        this.perceptionHub.registerDevice(device);
+        return this.perceptionHub.ingestScreenFrame(frame);
+      },
+    });
+    this.lastPolicySignature = this.policySignature(Date.now());
+    this.perceptionBridge = new CheckinV2Bridge({
+      status: () => {
+        this.syncPerceptionPolicy();
+        const now = Date.now();
+        const snap = this.perceptionHub.getPresenceSnapshot(now);
+        return { ...snap, diagnostics: this.buildDiagnostics(snap, now) };
+      },
+      setTier: (tier) => {
+        this.cfg.perceptionTier = tier;
+        this.perceptionPolicy.config.globalMaxTier = tier;
+        this.syncPerceptionPolicy();
+        this.coodockBridge.invalidate();
+        this.deps.persist?.({ perceptionTier: tier });
+      },
+      setOption: (patch) => {
+        const persistPatch: Record<string, unknown> = {};
+        if (typeof patch.desktopPageTextEnabled === 'boolean') {
+          this.cfg.desktopPageTextEnabled = patch.desktopPageTextEnabled;
+          persistPatch.desktopPageTextEnabled = patch.desktopPageTextEnabled;
+        }
+        if (typeof patch.desktopScreenCaptureEnabled === 'boolean') {
+          this.cfg.desktopScreenCaptureEnabled = patch.desktopScreenCaptureEnabled;
+          persistPatch.desktopScreenCaptureEnabled = patch.desktopScreenCaptureEnabled;
+        }
+        if (typeof patch.mobilePerceptionEnabled === 'boolean') {
+          this.cfg.mobilePerceptionEnabled = patch.mobilePerceptionEnabled;
+          persistPatch.mobilePerceptionEnabled = patch.mobilePerceptionEnabled;
+        }
+        if (Object.keys(persistPatch).length) {
+          this.syncPerceptionPolicy();
+          this.deps.persist?.(persistPatch);
+        }
+      },
+      context: (reason) => {
+        this.syncPerceptionPolicy();
+        return buildPerceptionContextPacket(this.perceptionHub, {
+          timezone: this.timezone,
+          triggerReason: reason,
+          maxTier: this.perceptionTier(),
+        });
+      },
+      externalStatus: () => {
+        this.syncPerceptionPolicy();
+        return this.currentExternalStatus();
+      },
+    });
   }
 
-  private get cfg(): CheckinConfigSection {
+  private warn(message: string): void {
+    if (this.host) {
+      this.host.log.warn(message);
+    } else if (this.pendingWarnings.length < 100) {
+      this.pendingWarnings.push(message);
+    }
+  }
+
+  private get cfg(): CheckinConfigSection & Partial<PerceptionV2Config> {
     return this.deps.cfg;
+  }
+
+  private perceptionTier(): PerceptionTier {
+    const raw = Number(this.cfg.perceptionTier ?? PERCEPTION_V2_DEFAULTS.perceptionTier);
+    if (raw === 1 || raw === 2 || raw === 3 || raw === 4) return raw;
+    return 1;
+  }
+
+  private perceptionQuietFrom(): string {
+    return typeof this.cfg.perceptionQuietFrom === 'string' ? this.cfg.perceptionQuietFrom.trim() : '';
+  }
+
+  private perceptionQuietTo(): string {
+    return typeof this.cfg.perceptionQuietTo === 'string' ? this.cfg.perceptionQuietTo.trim() : '';
+  }
+
+  private privacyDefaultPasswordManagers(): boolean {
+    return this.cfg.privacyDefaultPasswordManagers !== false;
+  }
+
+  private privacyAppDenylist(): string[] {
+    return Array.isArray(this.cfg.privacyAppDenylist) ? this.cfg.privacyAppDenylist : [];
+  }
+
+  private mobilePageTextMaxChars(): number {
+    const raw = Number(this.cfg.mobilePageTextMaxChars ?? PERCEPTION_V2_DEFAULTS.mobilePageTextMaxChars);
+    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : PERCEPTION_V2_DEFAULTS.mobilePageTextMaxChars;
+  }
+
+  private desktopPageTextMaxChars(): number {
+    const raw = Number(this.cfg.desktopPageTextMaxChars ?? PERCEPTION_V2_DEFAULTS.desktopPageTextMaxChars);
+    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : PERCEPTION_V2_DEFAULTS.desktopPageTextMaxChars;
+  }
+
+  private desktopPageTextIntervalMs(): number {
+    const raw = Number(this.cfg.desktopPageTextIntervalSeconds ?? PERCEPTION_V2_DEFAULTS.desktopPageTextIntervalSeconds);
+    const sec = Number.isFinite(raw) && raw >= 5 ? Math.min(3600, Math.floor(raw)) : PERCEPTION_V2_DEFAULTS.desktopPageTextIntervalSeconds;
+    return sec * 1000;
+  }
+
+  private redactionLevel(): RedactionLevel {
+    const raw = this.cfg.redactionLevel;
+    if (raw === 'minimal' || raw === 'standard' || raw === 'strict') return raw;
+    return PERCEPTION_V2_DEFAULTS.redactionLevel;
+  }
+
+  private isTier4Active(): boolean {
+    return this.cfg.tier4ExternalEnabled === true && this.perceptionTier() >= 4;
+  }
+
+  private snowlumaDir(): string {
+    return typeof this.cfg.snowlumaDir === 'string' ? this.cfg.snowlumaDir.trim() : '';
+  }
+
+  private snowlumaPollMs(): number {
+    const raw = Number(this.cfg.snowlumaPollSeconds ?? PERCEPTION_V2_DEFAULTS.snowlumaPollSeconds);
+    const sec = Number.isFinite(raw) && raw >= 5 ? Math.min(3600, Math.floor(raw)) : PERCEPTION_V2_DEFAULTS.snowlumaPollSeconds;
+    return sec * 1000;
+  }
+
+  private snowlumaStringList(raw: unknown): string[] {
+    return Array.isArray(raw) ? raw.map((v) => String(v).trim()).filter(Boolean) : [];
+  }
+
+  private ensureSnowLumaCollector(): SnowLumaCollector | null {
+    const dir = this.snowlumaDir();
+    if (this.cfg.snowlumaPerceptionEnabled !== true || !dir) {
+      this.snowlumaCollector = null;
+      this.snowlumaConfigKey = '';
+      this.snowlumaLastPageHash = null;
+      return null;
+    }
+    const ownerUin = typeof this.cfg.snowlumaOwnerUin === 'string' ? this.cfg.snowlumaOwnerUin.trim() : '';
+    const windowMinutes = Number(this.cfg.snowlumaWindowMinutes ?? PERCEPTION_V2_DEFAULTS.snowlumaWindowMinutes);
+    const beforeCount = Number(this.cfg.snowlumaBeforeCount ?? PERCEPTION_V2_DEFAULTS.snowlumaBeforeCount);
+    const afterCount = Number(this.cfg.snowlumaAfterCount ?? PERCEPTION_V2_DEFAULTS.snowlumaAfterCount);
+    const includePrivate = this.cfg.snowlumaIncludePrivate === true;
+    const groupAllowlist = this.snowlumaStringList(this.cfg.snowlumaGroupAllowlist);
+    const groupDenylist = this.snowlumaStringList(this.cfg.snowlumaGroupDenylist);
+    const maxChars = this.desktopPageTextMaxChars();
+    const redactionLevel = this.redactionLevel();
+    const key = JSON.stringify([
+      dir,
+      ownerUin,
+      windowMinutes,
+      beforeCount,
+      afterCount,
+      includePrivate,
+      groupAllowlist,
+      groupDenylist,
+      maxChars,
+      redactionLevel,
+      this.timezone,
+    ]);
+    if (this.snowlumaCollector && this.snowlumaConfigKey === key) {
+      return this.snowlumaCollector;
+    }
+    this.snowlumaCollector = new SnowLumaCollector({
+      snowlumaDir: dir,
+      ownerUin: ownerUin || undefined,
+      windowMinutes: Number.isFinite(windowMinutes) ? windowMinutes : PERCEPTION_V2_DEFAULTS.snowlumaWindowMinutes,
+      beforeCount: Number.isFinite(beforeCount) ? beforeCount : PERCEPTION_V2_DEFAULTS.snowlumaBeforeCount,
+      afterCount: Number.isFinite(afterCount) ? afterCount : PERCEPTION_V2_DEFAULTS.snowlumaAfterCount,
+      includePrivate,
+      groupAllowlist,
+      groupDenylist,
+      maxChars,
+      redactionLevel,
+      timezone: this.timezone,
+      onWarn: (source, message) => this.host?.log.warn(`checkin: ${source}: ${message}`),
+    });
+    this.snowlumaConfigKey = key;
+    this.snowlumaLastPageHash = null;
+    return this.snowlumaCollector;
+  }
+
+  /** 对外与测试可用：主动执行一次本地 SnowLuma 只读采样并镜像到 PerceptionHub。 */
+  async pollSnowLumaOnce(): Promise<boolean> {
+    this.syncPerceptionPolicy();
+    const collector = this.ensureSnowLumaCollector();
+    if (!collector || this.snowlumaPolling) return false;
+    this.snowlumaPolling = true;
+    try {
+      const activity = await collector.sampleActivity();
+      if (!activity) return false;
+      this.perceptionHub.registerDevice({
+        deviceId: collector.deviceId,
+        name: collector.deviceName,
+        platform: collector.platform,
+        capabilities: ['presence', 'app_usage', 'page_text'],
+        maxTier: 2,
+        locationHint: 'qq-snowluma',
+        agentVersion: '2',
+        lastSeenAt: activity.at,
+        online: true,
+      });
+      this.perceptionHub.ingestActivity(activity);
+      if (this.perceptionTier() >= 2) {
+        const page = await collector.capturePageText(this.desktopPageTextMaxChars(), this.redactionLevel());
+        if (page && page.contentHash !== this.snowlumaLastPageHash) {
+          if (this.perceptionHub.ingestPageText(page)) {
+            this.snowlumaLastPageHash = page.contentHash;
+          }
+        }
+      } else {
+        this.snowlumaLastPageHash = null;
+      }
+      return true;
+    } finally {
+      this.snowlumaPolling = false;
+    }
+  }
+
+  private syncSnowLumaPolling(): void {
+    if (!this.host || this.cfg.snowlumaPerceptionEnabled !== true || !this.snowlumaDir()) {
+      this.stopSnowLumaPoll();
+      return;
+    }
+    if (!this.snowlumaTimer) {
+      this.scheduleSnowLumaPoll(Math.min(2000, this.snowlumaPollMs()));
+    }
+  }
+
+  private scheduleSnowLumaPoll(delayMs: number): void {
+    if (this.snowlumaTimer) clearTimeout(this.snowlumaTimer);
+    this.snowlumaTimer = setTimeout(() => {
+      this.snowlumaTimer = null;
+      void this.pollSnowLumaOnce()
+        .catch((err) => {
+          this.collectorHealth.record('snowluma-poll', err);
+        })
+        .finally(() => {
+          if (this.host && this.cfg.snowlumaPerceptionEnabled === true && this.snowlumaDir()) {
+            this.scheduleSnowLumaPoll(this.snowlumaPollMs());
+          }
+        });
+    }, delayMs);
+    this.snowlumaTimer.unref?.();
+  }
+
+  private stopSnowLumaPoll(): void {
+    if (this.snowlumaTimer) {
+      clearTimeout(this.snowlumaTimer);
+      this.snowlumaTimer = null;
+    }
+  }
+
+  private policySignature(now: number): string {
+    return JSON.stringify([
+      this.perceptionPolicy.config.globalMaxTier,
+      this.perceptionPolicy.config.quietFrom ?? '',
+      this.perceptionPolicy.config.quietTo ?? '',
+      this.perceptionPolicy.isQuietHour(now),
+      this.perceptionPolicy.config.privacyDefaultPasswordManagers !== false,
+      this.perceptionPolicy.config.privacyAppDenylist ?? [],
+      this.cfg.mobilePerceptionEnabled !== false,
+      this.cfg.snowlumaPerceptionEnabled === true,
+      this.snowlumaDir(),
+    ]);
+  }
+
+  private syncPerceptionPolicy(): void {
+    const now = Date.now();
+    this.perceptionPolicy.config.globalMaxTier = this.perceptionTier();
+    this.perceptionPolicy.config.quietFrom = this.perceptionQuietFrom();
+    this.perceptionPolicy.config.quietTo = this.perceptionQuietTo();
+    this.perceptionPolicy.config.timezone = this.timezone;
+    this.perceptionPolicy.config.privacyDefaultPasswordManagers = this.privacyDefaultPasswordManagers();
+    this.perceptionPolicy.config.privacyAppDenylist = this.privacyAppDenylist();
+    this.externalRegistry.tier4Enabled = this.isTier4Active();
+    this.coodockBridge.setMaxChars(this.mobilePageTextMaxChars());
+    this.coodockBridge.setRedactionLevel(this.redactionLevel());
+    const sig = this.policySignature(now);
+    if (this.lastPolicySignature && sig !== this.lastPolicySignature) {
+      this.coodockBridge.invalidate();
+      this.snowlumaLastPageHash = null;
+    }
+    this.lastPolicySignature = sig;
+    if (this.host) {
+      this.syncSnowLumaPolling();
+    }
+  }
+
+  private buildDiagnostics(snapshot: PresenceSnapshot, now: number): PerceptionDiagnostics {
+    const quietFrom = this.perceptionQuietFrom();
+    const quietTo = this.perceptionQuietTo();
+    const perceptionQuietActive = this.perceptionPolicy.isQuietHour(now);
+    const perceptionQuietWindow = quietFrom && quietTo && quietFrom !== quietTo ? `${quietFrom}-${quietTo}` : null;
+    const mobilePerceptionEnabled = this.cfg.mobilePerceptionEnabled !== false;
+    const desktopPageTextEnabled = this.cfg.desktopPageTextEnabled === true;
+    const desktopScreenCaptureEnabled = this.cfg.desktopScreenCaptureEnabled === true;
+    const tier4ExternalEnabled = this.cfg.tier4ExternalEnabled === true;
+    const snowlumaPerceptionEnabled = this.cfg.snowlumaPerceptionEnabled === true;
+    const tier = snapshot.globalMaxTier;
+    const blockingReasons: string[] = [];
+    if (perceptionQuietActive && perceptionQuietWindow) {
+      blockingReasons.push(`当前处于暂停感知时段（${perceptionQuietWindow}，时区 ${this.timezone}）`);
+    }
+    if (!snapshot.devices.length) {
+      blockingReasons.push('还没有已连接或上报过的设备');
+    }
+    if (!mobilePerceptionEnabled) {
+      blockingReasons.push('手机感知开关（mobilePerceptionEnabled）已关闭');
+    }
+    if (tier >= 2 && !desktopPageTextEnabled) {
+      blockingReasons.push('电脑页面文字开关（desktopPageTextEnabled）未开启，本机桌面不会采集 L2 页面正文');
+    }
+    if (tier >= 3 && !desktopScreenCaptureEnabled) {
+      blockingReasons.push('电脑屏幕画面开关（desktopScreenCaptureEnabled）未开启，本机桌面不会采集 L3 画面');
+    }
+    if (tier >= 4 && !tier4ExternalEnabled) {
+      blockingReasons.push('L4 外部感知插件总开关（tier4ExternalEnabled）未开启');
+    }
+    if (snowlumaPerceptionEnabled && !this.snowlumaDir()) {
+      blockingReasons.push('SnowLuma 感知已开启但未配置目录（snowlumaDir）');
+    }
+    const localHealth =
+      this.localCollector && 'getHealth' in this.localCollector && typeof (this.localCollector as { getHealth?: unknown }).getHealth === 'function'
+        ? (this.localCollector as { getHealth: () => Array<{ source: string; message: string; at: number; count: number }> }).getHealth()
+        : [];
+    const snowlumaHealth = this.snowlumaCollector ? this.snowlumaCollector.getHealth() : [];
+    const collectorErrors = [...this.collectorHealth.snapshot(), ...localHealth, ...snowlumaHealth];
+    return {
+      perceptionQuietActive,
+      perceptionQuietWindow,
+      timezone: this.timezone,
+      mobilePerceptionEnabled,
+      desktopPageTextEnabled,
+      desktopScreenCaptureEnabled,
+      tier4ExternalEnabled,
+      snowlumaPerceptionEnabled,
+      blockingReasons,
+      ...(collectorErrors.length ? { collectorErrors } : {}),
+    };
+  }
+
+  private loadUsageTracker(): UsageTracker {
+    try {
+      const text = readFileSync(this.usageFile, 'utf8');
+      const raw = JSON.parse(text);
+      if (raw && typeof raw === 'object' && raw.samples && typeof raw.samples === 'object') {
+        this.corruptUsageOnLoad = false;
+        return UsageTracker.fromJSON(raw);
+      }
+      this.corruptUsageOnLoad = true;
+      this.warn(`checkin: 使用时长记录格式异常（${this.usageFile}），已回落空状态并在下次保存前备份`);
+    } catch (err) {
+      if (!isEnoent(err)) {
+        this.corruptUsageOnLoad = true;
+        this.warn(`checkin: 读取使用时长记录失败（${this.usageFile}），将在下次保存前备份原文件：${msg(err)}`);
+      }
+    }
+    return new UsageTracker();
+  }
+
+  private saveUsageTracker(): boolean {
+    try {
+      if (this.corruptUsageOnLoad && existsSync(this.usageFile) && statSync(this.usageFile).isFile()) {
+        const backup = `${this.usageFile}.corrupt-${Date.now()}`;
+        try {
+          renameSync(this.usageFile, backup);
+          this.warn(`checkin: 已备份损坏的使用时长记录到 ${backup}`);
+        } catch (bakErr) {
+          this.warn(`checkin: 备份损坏的使用时长记录失败：${msg(bakErr)}`);
+        }
+        this.corruptUsageOnLoad = false;
+      }
+      const tmp = `${this.usageFile}.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.perceptionHub.usage.toJSON()), 'utf8');
+      renameSync(tmp, this.usageFile);
+      return true;
+    } catch (err) {
+      this.warn(`checkin: 保存使用时长记录失败：${msg(err)}`);
+      return false;
+    }
+  }
+
+  private configureExternalProviders(): void {
+    this.externalSlots = [];
+    const asrUrl = typeof this.cfg.tier4AsrUrl === 'string' ? this.cfg.tier4AsrUrl.trim() : '';
+    if (asrUrl) {
+      this.externalRegistry.registerAudio(
+        new HttpAudioTranscriptAdapter({ id: 'http-asr', baseUrl: asrUrl }),
+      );
+      this.externalSlots.push({ id: 'http-asr', kind: 'audio', available: true, detail: asrUrl });
+    }
+    const diarUrl = typeof this.cfg.tier4DiarizationUrl === 'string' ? this.cfg.tier4DiarizationUrl.trim() : '';
+    if (diarUrl) {
+      this.externalRegistry.registerDiarization(
+        new HttpDiarizationAdapter({ id: 'http-diarization', baseUrl: diarUrl }),
+      );
+      this.externalSlots.push({ id: 'http-diarization', kind: 'diarization', available: true, detail: diarUrl });
+    }
+    const camUrls = Array.isArray(this.cfg.tier4CameraUrls) ? this.cfg.tier4CameraUrls : [];
+    camUrls.forEach((rawUrl, index) => {
+      const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+      if (!url) return;
+      const id = `http-camera-${index + 1}`;
+      this.externalRegistry.registerCamera(
+        new HttpCameraFeedAdapter({ id, url, deviceId: this.localDeviceId }),
+      );
+      this.externalSlots.push({ id, kind: 'camera', available: true, detail: url });
+    });
+  }
+
+  private currentExternalStatus(): ExternalSlotStatus[] {
+    const active = this.isTier4Active();
+    const live = new Map(this.externalRegistry.getProviderStatuses().map((s) => [`${s.kind}:${s.id}`, s]));
+    return this.externalSlots.map((slot) => {
+      const state = live.get(`${slot.kind}:${slot.id}`);
+      if (!active) {
+        return {
+          ...slot,
+          available: false,
+          detail: '未启用（需要开启 L4 外部感知插件并将全局层级调至 L4）',
+          lastSuccessAt: state?.lastSuccessAt ?? null,
+          lastErrorAt: state?.lastErrorAt ?? null,
+          lastError: state?.lastError ?? null,
+          consecutiveErrors: state?.consecutiveErrors ?? 0,
+        };
+      }
+      const available = state ? state.available : slot.available;
+      const detail = state?.lastError ? `${slot.detail}（最近失败：${state.lastError}）` : slot.detail;
+      return {
+        ...slot,
+        available,
+        detail,
+        lastSuccessAt: state?.lastSuccessAt ?? null,
+        lastErrorAt: state?.lastErrorAt ?? null,
+        lastError: state?.lastError ?? null,
+        consecutiveErrors: state?.consecutiveErrors ?? 0,
+      };
+    });
+  }
+
+  /** 对外暴露：向 v2 Hub 投递一条 CooDock 手机事件包（测试与宿主桥接共用）。 */
+  ingestCooDockEvent(envelope: unknown): boolean {
+    if (this.cfg.mobilePerceptionEnabled === false) return false;
+    this.syncPerceptionPolicy();
+    return this.coodockBridge.ingest(envelope);
+  }
+
+  /** 对外暴露：获取内部 v2 Hub 与 Bridge（便于测试与扩展接线）。 */
+  getPerceptionHub(): PerceptionHub {
+    return this.perceptionHub;
+  }
+
+  getPerceptionBridge(): CheckinV2Bridge {
+    return this.perceptionBridge;
+  }
+
+  getExternalRegistry(): ExternalSenseRegistry {
+    return this.externalRegistry;
+  }
+
+  getIngestAddress(): { address: string; port: number } | null {
+    return this.ingestListenAddress;
   }
 
   private get timezone(): string {
@@ -266,10 +822,11 @@ export class CheckinWorld implements World {
       'checkin.quiet': `${this.cfg.quietFrom}–${this.cfg.quietTo}`,
       'checkin.pending': String(this.store.pending().length),
       'checkin.watch': this.cfg.watchActivity ? '在观察前台窗口' : '没在观察窗口',
+      'checkin.perception': formatPerceptionEvent(this.perceptionHub.getPresenceSnapshot()),
       'checkin.limits': [
         lim.perDay > 0 ? `一天最多 ${lim.perDay} 条` : '一天不限条数',
         lim.perHour > 0 ? `每小时最多 ${lim.perHour} 条` : '每小时不限',
-        lim.gap > 0 ? `两条之间至少隔 ${lim.gap} 分钟` : `两条之间不设间隔，被无视时按 ${GAP_FALLBACK_MIN} 分钟的基数退避`,
+        lim.gap > 0 ? `两条之间至少隔 ${lim.gap} 分钟` : '两条之间不设间隔与退避',
         `同一个程序得先连续待满 ${lim.sameApp} 分钟`,
         `键鼠停着超过 ${FOCUS_IDLE_MS / 60_000} 分钟时，要看画面还在不在动；画面停住超过 ${STILL_WINDOW_MS / 60_000} 分钟就不给由头了`,
       ].join('、'),
@@ -310,7 +867,15 @@ export class CheckinWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [this.noteTool(), this.listTool(), this.doneTool(), this.activityTool(), this.journalReadTool(), this.journalAppendTool()];
+    return [
+      this.noteTool(),
+      this.listTool(),
+      this.doneTool(),
+      this.activityTool(),
+      this.journalReadTool(),
+      this.journalAppendTool(),
+      ...createPerceptionTools(this.perceptionBridge),
+    ];
   }
 
   webUi(language: Language = 'zh'): WorldWebUiDecl {
@@ -319,17 +884,18 @@ export class CheckinWorld implements World {
     // 那一排灯：一颗一件事，World 列表行内显示成「名字 · 说明」，悬停也是这句。
     // state 只决定颜色：online 绿 / loading 黄（有条件或临时停着）/ error 红 / offline 灰。
     const lamps: WorldLamp[] = [];
-    // 1. 监测：开没开、为什么没在动
+    // 1. 监测：开没开、为什么没在动（仅在「暂停感知时段」停采样；静音不搭话时段仍继续采样以支持主动查询）
     const seconds = Math.max(15, Math.round(Number(this.cfg.sampleSeconds) || 60));
+    const perceptionQuiet = this.inPerceptionQuiet(Date.now());
     if (!this.host) {
       lamps.push({ label: t.lampWatchLabel, state: 'offline', hint: t.lampWatchOffline });
     } else if (!this.petPresent) {
       lamps.push({ label: t.lampWatchLabel, state: 'offline', hint: t.lampWatchPetOff });
-    } else if (this.inQuiet(Date.now())) {
+    } else if (perceptionQuiet) {
       lamps.push({
         label: t.lampWatchLabel,
         state: 'loading',
-        hint: t.lampWatchQuiet(this.cfg.quietFrom ?? '', this.cfg.quietTo ?? ''),
+        hint: t.lampWatchQuiet(this.perceptionQuietFrom(), this.perceptionQuietTo()),
       });
     } else {
       lamps.push({
@@ -394,9 +960,15 @@ export class CheckinWorld implements World {
           description: t.panelPendingDescription,
           getMethods: ['list'],
         },
+        {
+          id: 'perception',
+          title: zh ? '渐进感知' : 'Perception',
+          description: zh ? '设备与感知层级' : 'Devices & perception tiers',
+          getMethods: ['status', 'usage', 'pageText', 'externalStatus'],
+        },
       ],
       invoke: (panel, method, args) => this.invokePanel(panel, method, args),
-      config: checkinConfigGroups(language),
+      config: [...checkinConfigGroups(language), ...perceptionConfigGroups(language)],
       promptDocs: [
         {
           key: 'worlds.checkin.envPrompt',
@@ -420,18 +992,41 @@ export class CheckinWorld implements World {
 
   async start(host: WorldHost): Promise<void> {
     this.host = host;
+    if (this.pendingWarnings.length) {
+      for (const w of this.pendingWarnings) host.log.warn(w);
+      this.pendingWarnings = [];
+    }
+    this.syncPerceptionPolicy();
 
-    // 只适配 Windows：前台窗口、键鼠空闲、整屏截图、画面指纹全压在 Win32 API 和 PowerShell 上，
-    // 桌宠本身也只有 Windows 版。别的平台上装了也做不了事，直接不启动。
-    // （package.json 里 `"os": ["win32"]` 已经在安装这一步拦住正常路径，这里是手动放进扩展目录时的兜底。）
+    // v2 多设备接入服务：仅在配置了非空 hubToken 时启动，跨平台（Windows / Linux / macOS）通用；绝不向日志打印令牌。
+    const hubToken = typeof this.cfg.hubToken === 'string' ? this.cfg.hubToken.trim() : '';
+    if (hubToken) {
+      const listenHost =
+        typeof this.cfg.hubListenHost === 'string' && this.cfg.hubListenHost.trim()
+          ? this.cfg.hubListenHost.trim()
+          : PERCEPTION_V2_DEFAULTS.hubListenHost;
+      const rawPort = Number(this.cfg.hubListenPort ?? PERCEPTION_V2_DEFAULTS.hubListenPort);
+      const listenPort = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : PERCEPTION_V2_DEFAULTS.hubListenPort;
+      try {
+        const server = new PerceptionIngestServer(this.perceptionHub, { token: hubToken });
+        const addr = await server.start(listenHost, listenPort);
+        this.ingestServer = server;
+        this.ingestListenAddress = { address: addr.address, port: addr.port };
+        host.log.info(`checkin: v2 感知接入服务已监听 ${addr.address}:${addr.port}（当前全局上限 L${this.perceptionTier()}）`);
+      } catch (err) {
+        host.log.warn(`checkin: v2 感知接入服务启动失败：${msg(err)}`);
+      }
+    }
+
+    // 原版桌面采样本机依赖 Win32 API / PowerShell / 桌宠；非 Windows 平台只运行 v2 Hub 接入，不启动旧版 Win32 定时器。
     if (process.platform !== 'win32') {
-      host.log.warn(`checkin: 只适配 Windows（本机 ${process.platform}），模块不启动`);
+      host.log.info(`checkin: 本机为 ${process.platform}，旧版 Windows 桌面采样已跳过，v2 多设备感知已就绪`);
       return;
     }
 
     host.log.info(
       `checkin: ${this.cfg.watchActivity ? '看前台窗口' : '只看跟进'}；安静 ${this.cfg.quietFrom}–${this.cfg.quietTo}；` +
-        `挂着 ${this.store.pending().length} 条`,
+        `挂着 ${this.store.pending().length} 条；感知上限 L${this.perceptionTier()}`,
     );
 
     this.armTimers(host);
@@ -446,7 +1041,18 @@ export class CheckinWorld implements World {
       clearTimeout(this.petTimer);
       this.petTimer = null;
     }
+    this.stopSnowLumaPoll();
     this.disarmTimers();
+    if (this.ingestServer) {
+      try {
+        await this.ingestServer.stop();
+      } catch (err) {
+        this.host?.log.warn(`checkin: 关闭 v2 接入服务失败：${msg(err)}`);
+      }
+      this.ingestServer = null;
+      this.ingestListenAddress = null;
+    }
+    this.saveUsageTracker();
     this.host = null;
     this.relay.save();
     this.store.save();
@@ -592,7 +1198,6 @@ export class CheckinWorld implements World {
       if (now - this.lastPokeAt < POKE_MIN_GAP_MS) return;
       this.lastPokeAt = now;
       const look = await this.lookSample();
-      if (!look) return;
       await this.pushPoke(look);
     } catch (err) {
       host.log.warn(`checkin: 看戳没看成：${msg(err)}`);
@@ -698,7 +1303,6 @@ export class CheckinWorld implements World {
 
   private async pushCompanion(host: WorldHost, now: number): Promise<void> {
     const look = await this.lookSample();
-    if (!look) return;
     const { sample } = look;
     const shot = await this.takeShot();
     this.companionCount += 1;
@@ -762,8 +1366,13 @@ export class CheckinWorld implements World {
    */
   private async refreshPrint(now: number): Promise<void> {
     if (this.printAt && now - this.printAt < PRINT_MIN_INTERVAL_MS) return;
-    const next = await (this.deps.print ?? capturePrint)();
+    const next = await (
+      this.deps.print
+        ? this.deps.print()
+        : capturePrint((message) => this.collectorHealth.record('screen-print', message))
+    );
     if (!next) return;
+    this.collectorHealth.clear('screen-print');
     this.printAt = now;
     if (!this.lastPrint) {
       // 第一次拿到画面：当成「刚从在变的状态开始看」，从这里起算静止了多久
@@ -977,9 +1586,10 @@ export class CheckinWorld implements World {
     // 醒来：安静时段结束那一次，或者自定义的钟点
     this.maybeWake(host, now, quiet);
 
-    // 安静时段一次都不采：这段时间不推任何东西，采了也没用处，白烧一个 powershell
+    // 仅在配置了「暂停感知时段」时停采样；默认静音时段（不搭话）仍照常采样以支持主动查询和 L2-L4 感知
+    const perceptionQuiet = this.inPerceptionQuiet(now);
     if (this.cfg.watchActivity) {
-      const every = this.sampleEvery(quiet);
+      const every = this.sampleEvery(perceptionQuiet);
       if (every > 0 && (!this.lastSampleAt || now - this.lastSampleAt >= every)) {
         await this.sampleNow();
       }
@@ -1166,15 +1776,14 @@ export class CheckinWorld implements World {
       name: 'journal_append',
       description:
         '往《心事.md》里写一条：答的是哪个问题、答了什么，今天有没有冒出新问题。醒来时写，一天一条就够。' +
-        '太短、或者跟上一模一样会被拒收——那是为了逼自己说点这次真的想到的；' +
-        '真什么都没想出来，就写「今天没想法」，这句不算太短，连着写也不会被拒。',
+        '尽量写下真实想法（哪怕简短，或延续前几天的思考也可以）；仅拒绝空白内容。',
       tags: ['write'],
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           question: { type: 'string', description: '答的是哪一句问题（照抄），或者「今天在想……」' },
-          answer: { type: 'string', description: '认真答的那一段，别糊弄；太短会被拒收（「今天没想法」除外）' },
+          answer: { type: 'string', description: '写下真实的想法（不能为空白）' },
           fresh: { type: 'string', description: '顺带冒出来的新问题，一句；没有就不填' },
         },
         required: ['answer'],
@@ -1211,10 +1820,11 @@ export class CheckinWorld implements World {
     if (lim.perDay > 0 && soft.day === day && soft.count >= lim.perDay) return;
     if (lim.perHour > 0 && this.store.countSince(now, 60 * 60_000) >= lim.perHour) return;
 
-    // 间隔填 0 时也要有个基数，否则「被无视就退避」等于没退避
-    const base = lim.gap > 0 ? lim.gap : GAP_FALLBACK_MIN;
-    const gap = base * 60_000 * Math.min(2 ** soft.ignored, 2 ** IGNORED_MAX);
-    if (soft.lastAt && now - soft.lastAt < gap) return;
+    // 间隔填 0 时彻底禁用最小间隔与退避；大于 0 时才按被无视次数退避
+    if (lim.gap > 0) {
+      const gap = lim.gap * 60_000 * Math.min(2 ** soft.ignored, 2 ** IGNORED_MAX);
+      if (soft.lastAt && now - soft.lastAt < gap) return;
+    }
 
     // 上次搭话后他一句话都没接 → 退避一步；接了 → 回到基准
     const ignored = soft.lastAt > 0 && !this.spokeSince(soft.lastAt) ? Math.min(soft.ignored + 1, IGNORED_MAX) : 0;
@@ -1230,9 +1840,6 @@ export class CheckinWorld implements World {
       focusNote +
       (shot ? '顺手截了一张图，你自己看。' : '') +
       '要是这会儿有句短的想说，就说出来（气泡，一两行）；像旁边的人那样说，别用监控口径。';
-
-    this.store.rollDay(day);
-    this.store.markSoft(day, now, ignored);
 
     try {
       await host.pushEvent(
@@ -1253,6 +1860,9 @@ export class CheckinWorld implements World {
         },
         { trigger: 'flush' },
       );
+      // 仅在事件实际投递成功后再记账，投递失败不扣次数也不推进退避
+      this.store.rollDay(day);
+      this.store.markSoft(day, now, ignored);
     } catch (err) {
       host.log.warn(`checkin: 搭话没能送出去：${msg(err)}`);
     }
@@ -1320,10 +1930,10 @@ export class CheckinWorld implements World {
   /** 立刻采一次前台窗口，不看采样间隔。 */
   /**
    * 这一拍该隔多久采一次；0 = 这一拍不采。
-   * 安静时段优先级最高，一次都不采；人不在时按离开时长放档（见 AWAY_TIER*）。
+   * 仅在配置了「暂停感知时段」时停采；人不在时按离开时长放档（见 AWAY_TIER*）。
    */
-  private sampleEvery(quiet: boolean): number {
-    if (quiet) return 0;
+  private sampleEvery(perceptionQuiet: boolean): number {
+    if (perceptionQuiet) return 0;
     const sec = Number(this.cfg.sampleSeconds);
     const base = Math.max(15, Number.isFinite(sec) ? sec : 60) * 1000;
     if (this.awaySince === null) return base;
@@ -1336,8 +1946,9 @@ export class CheckinWorld implements World {
   private async sampleNow(): Promise<Sample | null> {
     if (!this.cfg.watchActivity) return null;
     this.lastSampleAt = Date.now();
-    const sample = await sampleForeground();
+    const sample = await sampleForeground((message) => this.collectorHealth.record('foreground-probe', message));
     if (!sample) return null;
+    this.collectorHealth.clear('foreground-probe');
     // 走没走、回没回，光看这一次的 idleMs 就知道了（采样本身就是计时器）
     await this.watchAway(sample, Date.now());
     // 自己的窗口（桌宠、控制台）不算「他在干什么」
@@ -1354,9 +1965,10 @@ export class CheckinWorld implements World {
    * 而这一眼是被他戳/摸出来的、按需采一次。以前把它拦在这里，
    * 关掉「看前台窗口」之后连戳两下和连摸两下就全哑了——只开陪伴却一眼都递不出去。
    */
-  private async lookSample(): Promise<Look | null> {
+  private async lookSample(): Promise<Look> {
     this.lastSampleAt = Date.now();
-    const fresh = await sampleForeground();
+    const fresh = await sampleForeground((message) => this.collectorHealth.record('foreground-probe', message));
+    if (fresh) this.collectorHealth.clear('foreground-probe');
     if (fresh && !isSelfApp(fresh.proc)) {
       this.pushSample(fresh);
       return { sample: fresh, selfNow: false, fromLast: false };
@@ -1372,6 +1984,74 @@ export class CheckinWorld implements World {
     this.samples.push(sample);
     if (this.samples.length > SAMPLES_MAX) {
       this.samples.splice(0, this.samples.length - SAMPLES_MAX);
+    }
+    this.mirrorLocalSampleToHub(sample);
+  }
+
+  private mirrorLocalSampleToHub(sample: Sample): void {
+    try {
+      this.syncPerceptionPolicy();
+      const platform: DevicePlatform =
+        process.platform === 'win32' || process.platform === 'linux' || process.platform === 'darwin'
+          ? process.platform
+          : 'other';
+      const capabilities: ('presence' | 'app_usage' | 'page_text' | 'screen_image' | 'pet')[] = [
+        'presence',
+        'app_usage',
+      ];
+      if (this.cfg.desktopPageTextEnabled === true) capabilities.push('page_text');
+      if (this.cfg.desktopScreenCaptureEnabled === true || this.cfg.screenshot === true) capabilities.push('screen_image');
+      if (platform === 'win32') capabilities.push('pet');
+      this.perceptionHub.registerDevice({
+        deviceId: this.localDeviceId,
+        name: hostname(),
+        platform,
+        capabilities,
+        maxTier: 4,
+        locationHint: 'local-desktop',
+        lastSeenAt: sample.at,
+        online: true,
+      });
+      this.perceptionHub.ingestActivity({
+        deviceId: this.localDeviceId,
+        deviceName: hostname(),
+        platform,
+        at: sample.at,
+        appId: sample.proc || 'unknown',
+        appLabel: sample.proc || 'unknown',
+        title: sample.title,
+        idleMs: Math.max(0, sample.idleMs),
+        screenOn: true,
+        locked: false,
+        media: isWatchingVideo(sample.proc, sample.title),
+      });
+      this.collectorHealth.clear('hub-mirror');
+      if (
+        this.cfg.desktopPageTextEnabled === true &&
+        this.perceptionTier() >= 2 &&
+        this.localCollector?.capturePageText &&
+        sample.at - this.lastDesktopPageTextAt >= this.desktopPageTextIntervalMs()
+      ) {
+        this.lastDesktopPageTextAt = sample.at;
+        const capture = this.localCollector.capturePageText as (
+          maxChars?: number,
+          redactionLevel?: RedactionLevel,
+        ) => Promise<PageTextSnapshot | null>;
+        void capture
+          .call(this.localCollector, this.desktopPageTextMaxChars(), this.redactionLevel())
+          .then((page) => {
+            if (page) {
+              this.collectorHealth.clear('desktop-page-text');
+              this.perceptionHub.ingestPageText(page);
+            }
+          })
+          .catch((err) => {
+            this.collectorHealth.record('desktop-page-text', err);
+          });
+      }
+    } catch (err) {
+      // v2 镜像失败不影响旧版采样主流程，但记录限频警告与健康状态便于排障
+      this.collectorHealth.record('hub-mirror', err);
     }
   }
 
@@ -1417,8 +2097,11 @@ export class CheckinWorld implements World {
     if (!this.cfg.screenshot) return null;
     if (this.canSeeImages() !== true) return null;
     const size = this.shotSize();
-    const shot = await captureScreen(size.width, size.quality);
+    const shot = await captureScreen(size.width, size.quality, (message) =>
+      this.collectorHealth.record('screen-capture', message),
+    );
     if (!shot) return null;
+    this.collectorHealth.clear('screen-capture');
     return {
       bytes: shot.bytes,
       mime: shot.mime,
@@ -1495,6 +2178,7 @@ export class CheckinWorld implements World {
   }
 
   private async invokePanel(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    if (panel === 'perception') return this.perceptionBridge.invoke(method, args);
     if (panel === 'pending') return this.pendingPanel(method, args);
     if (panel === 'switches') return this.switchesPanel(method, args);
     if (panel !== 'probe') throw new Error(`不认识的面板：${panel}`);
@@ -1510,7 +2194,6 @@ export class CheckinWorld implements World {
         return { ...this.probeStatus(), pushed: false, reason: sample ? '只采样' : '只采样（前台是 Coo 自己，不算数）' };
       }
       const look = await this.lookSample();
-      if (!look) return { ...this.probeStatus(), pushed: false, reason: '没采到前台窗口' };
       const result = await this.nudgeNow(look);
       return { ...this.probeStatus(), ...result };
     }
@@ -1591,7 +2274,9 @@ export class CheckinWorld implements World {
       case 'watchActivity': {
         if (!this.host) return '扩展没在跑';
         if (!this.petPresent) return '桌宠没开，停着';
-        if (quiet) return `安静时段 ${this.cfg.quietFrom ?? ''}–${this.cfg.quietTo ?? ''}，不采样`;
+        if (this.inPerceptionQuiet(Date.now())) {
+          return `暂停感知时段 ${this.perceptionQuietFrom()}–${this.perceptionQuietTo()}，不采样`;
+        }
         return p.watching ? `每 ${p.sampleSeconds} 秒看一次` : '关着，只剩跟进';
       }
       case 'lookEnabled': {
@@ -1797,6 +2482,9 @@ export class CheckinWorld implements World {
         const thread = this.store.add(body, dueAt);
         // 「他走了这趟，模型有没有留下结论」就靠这个时间点判断
         this.lastNoteAt = Date.now();
+        if (!this.store.isPersisted()) {
+          return `已暂存在内存中（#${shortId(thread.id)}）：${body}，但写入磁盘失败（${this.store.lastError() ?? '未知错误'}），重启后可能丢失。`;
+        }
         return `记下了（#${shortId(thread.id)}）：${body}。${this.dueText(dueAt)}`;
       },
     };
@@ -1838,6 +2526,9 @@ export class CheckinWorld implements World {
         });
         if (!thread) return '没找到对应的那条，可能已经清掉了。';
         this.store.close(thread.id, 'done');
+        if (!this.store.isPersisted()) {
+          return `已在内存中标掉这条：${thread.text}，但写入磁盘失败（${this.store.lastError() ?? '未知错误'}），重启后可能恢复。`;
+        }
         return `好，这条不提了：${thread.text}`;
       },
     };
@@ -1919,6 +2610,13 @@ export class CheckinWorld implements World {
     if (from === to) return false;
     const m = this.minuteOfDay(now);
     return from < to ? m >= from && m < to : m >= from || m < to;
+  }
+
+  private inPerceptionQuiet(now: number): boolean {
+    this.perceptionPolicy.config.quietFrom = this.perceptionQuietFrom();
+    this.perceptionPolicy.config.quietTo = this.perceptionQuietTo();
+    this.perceptionPolicy.config.timezone = this.timezone;
+    return this.perceptionPolicy.isQuietHour(now);
   }
 
   /** 当前程序连续待了多久（分钟）。 */
@@ -2066,6 +2764,10 @@ function touchKind(e: { meta?: Record<string, unknown> }): unknown {
   const touch = e.meta?.touch;
   if (!touch || typeof touch !== 'object') return undefined;
   return (touch as { kind?: unknown }).kind;
+}
+
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT');
 }
 
 function msg(err: unknown): string {

@@ -91,10 +91,15 @@ export class QqRelay {
   private state: RelayState;
   private lastWarnAt = 0;
   private lastWarn = '';
+  /** 发送通道现在是不是坏的；恢复时补一句 info，不再每跳刷 warn。 */
+  private sendFailing = false;
+  private lastSendWarn = '';
+  private lastSendWarnAt = 0;
 
   constructor(
     private readonly file: string,
     private readonly warn: (message: string) => void,
+    private readonly info: (message: string) => void = () => {},
   ) {
     this.state = loadState(file);
   }
@@ -154,6 +159,11 @@ export class QqRelay {
       this.note(!api ? '没有配 OneBot 地址' : '不知道发给谁（填个号，或者先跟我私聊一句）', now);
       return;
     }
+    // 只允许本机回环：令牌不能跟着一个改错（或被改坏）的地址发到外网
+    if (!isLoopbackApi(api)) {
+      this.note('OneBot 地址必须是本机回环（127.0.0.1 / localhost / ::1）', now);
+      return;
+    }
 
     if (latest > this.state.cursor) {
       let events: EventEnvelope[];
@@ -204,12 +214,17 @@ export class QqRelay {
       try {
         await sendPrivate(api, token, target, head.text);
       } catch (err) {
-        this.warn(`checkin: 转 QQ 没发出去，攒着下一跳再试：${msg(err)}`);
+        this.noteSend(msg(err), now);
         break;
       }
       this.state.pending.shift();
       this.state.recent.push({ text: head.text, at: now });
       if (this.state.recent.length > RECENT_MAX) this.state.recent.splice(0, this.state.recent.length - RECENT_MAX);
+      if (this.sendFailing) {
+        this.sendFailing = false;
+        this.lastSendWarn = '';
+        this.info('checkin: 转 QQ 恢复了');
+      }
       this.save();
     }
   }
@@ -248,6 +263,31 @@ export class QqRelay {
     this.lastWarnAt = now;
     this.warn(`checkin: 转 QQ 没做成，${reason}`);
   }
+
+  /** 发送失败：同一原因十分钟最多一条，别每 30 秒刷一行。 */
+  private noteSend(reason: string, now: number): void {
+    if (this.sendFailing && this.lastSendWarn === reason && now - this.lastSendWarnAt < WARN_EVERY_MS) return;
+    this.sendFailing = true;
+    this.lastSendWarn = reason;
+    this.lastSendWarnAt = now;
+    this.warn(`checkin: 转 QQ 没发出去，攒着下一跳再试：${reason}`);
+  }
+}
+
+/**
+ * 只允许本机回环：OneBot 一般就在本机，令牌不该跟着一个改错的地址发到外面。
+ * 接受 127.0.0.1 / localhost / ::1（以及展开写法）；别的地址直接拒绝发送。
+ */
+export function isLoopbackApi(api: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(String(api));
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1';
 }
 
 /** 一条 OneBot v11 `send_private_msg`。 */

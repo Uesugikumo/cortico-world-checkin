@@ -30,6 +30,12 @@ export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
               maximum: 10080,
               description: '过多少分钟再来提；不给就两小时后',
             },
+            context: {
+              type: 'string',
+              description:
+                '当时他的原话或场景，一句。下次问的时候靠它才问得具体；' +
+                '已经写在 text 里了就不用重复填',
+            },
           },
           required: ['text'],
         },
@@ -38,20 +44,28 @@ export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
         name: 'checkin_list',
         tags: ['read'],
         summary: '看还有哪些挂着要跟进的事',
-        description: '看现在还有哪些挂着要跟进的事，以及各自什么时候提。',
+        description: '看现在还有哪些挂着要跟进的事、各自问过几次、什么时候再提；末尾附最近三条有结果的跟进。',
         parameters: { type: 'object', additionalProperties: false, properties: {} },
       },
       {
         name: 'checkin_done',
         tags: ['write'],
-        summary: '把一条跟进标掉',
-        description: '这件事有结果了、不用再问，标掉它。也可以用来放弃（他明显不想聊那件事）。',
+        summary: '结掉一条跟进（唯一入口）',
+        description:
+          '这件事有结果了、不用再问，标掉它。也可以用来放弃（他明显不想聊那件事）。' +
+          '他说「那条结了」「别再问了」的时候也用它——这是结跟进的唯一入口，面板上没有按钮。' +
+          'text 写他随口说的那几个字就行，不要求跟原文一模一样，会挑最像的那条。' +
+          '有结果就把结果写进 result——下次遇到同类的事，靠它才知道上次是怎么收场的。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: {
             id: { type: 'string', description: '编号，写前几位就行' },
             text: { type: 'string', description: '或者写这件事里的几个字，按原文找' },
+            result: {
+              type: 'string',
+              description: '结果：他怎么说、事情怎么样了，一句。放弃的就写「没问出来」或「他不想聊」',
+            },
           },
         },
       },
@@ -68,7 +82,7 @@ export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
         name: 'journal_read',
         tags: ['read'],
         summary: '翻自己的心事本',
-        description: '翻自己的《心事.md》：上一条写了什么、还有哪些问题没答，顺带列出待跟进的事。醒来的时候先看它，别每轮都翻。',
+        description: '翻自己的《心事.md》：上一条写了什么、还有哪些问题没答，顺带列出待跟进的事和最近问出结果的跟进。醒来的时候先看它，别每轮都翻。',
         parameters: { type: 'object', additionalProperties: false, properties: {} },
       },
       {
@@ -89,6 +103,51 @@ export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
           },
           required: ['answer'],
         },
+      },
+      {
+        name: 'checkin_away',
+        tags: ['write'],
+        summary: '记下离开计划',
+        description:
+          '他明确说要离开一阵、并给了时长（去上班、出去一趟、几小时后回来）时记下离开计划：' +
+          '这期间键鼠动不会被当成回来，也不会再问「人呢」。只说时长、没说去哪也要记。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            minutes: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 10080,
+              description: '大概多久回来（分钟）；12 小时填 720',
+            },
+            reason: { type: 'string', description: '去干什么，一句；可以空' },
+            remote: { type: 'boolean', description: '他会不会远程操作这台电脑；只影响文案，不影响判定' },
+          },
+          required: ['minutes'],
+        },
+      },
+      {
+        name: 'checkin_back',
+        tags: ['write'],
+        summary: '结束离开 / 确认回来',
+        description:
+          '他说「我回来了」「提前回来了」，或者要取消离开计划时用：结束这一趟离开，推一条回来由头。' +
+          '没有离开计划但确实走开过一阵，也可以用来手动收尾。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            note: { type: 'string', description: '顺带记一句：怎么回来的、路上怎么样；可以空' },
+          },
+        },
+      },
+      {
+        name: 'checkin_plan',
+        tags: ['read'],
+        summary: '看离开计划',
+        description: '看当前离开计划、这一趟问过没有、连续在场多久。他问「你记得我几点回来吗」、或者你拿不准该不该再问时用。',
+        parameters: { type: 'object', additionalProperties: false, properties: {} },
       },
     ],
     events: [
@@ -118,6 +177,12 @@ export const CHECKIN: WorldDefinition<CheckinConfigSection> = {
         tags: ['speak'],
         description:
           '醒来了：安静时段结束、或者到了你设的钟点。正文让它翻《心事.md》答一句、再看有没有应过没做的事。安静时段里或人不在时只写不出声。',
+      },
+      {
+        type: 'checkin.plan',
+        tags: ['speak'],
+        description:
+          '离开计划的提醒：计划还没到期但键鼠连续在场够久，问一句是不是提前回来了；或者计划到点还没确认回来，递一条可以说话的关心。安静时段顺延，每种只递一次。',
       },
     ],
   },

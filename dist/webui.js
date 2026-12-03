@@ -1,8 +1,5 @@
-// Where Are You · 状态
-// 手写产物：上面是开关和状态，最底下是眼下采到的前台窗口。
-// 真正干活的是 World 那边的 invoke('probe', …)，这里不 import 任何运行时。
-
-const REFRESH_MS = 5000;
+// Where Are You · 面板
+// 手写产物：两张面板（开关 / 小本本），不 import 任何运行时。
 
 // 开关页最底下那行反馈渠道
 const FEEDBACK_EMAIL = '1735820759@qq.com';
@@ -47,186 +44,23 @@ async function copyPath(text, btn) {
   }, 1600);
 }
 
-function mountProbe(ctx) {
-  const ui = ctx.ui;
-  // 面板标签已经写着「状态」，卡片自己不再重复一个标题。
-  const sheet = ui.sheet({ title: '' });
-  const head = sheet.el.querySelector('h3');
-  if (head) head.remove();
-
-  const shotPill = ui.pill('—', 'plain');
-  const pokePill = ui.pill('—', 'plain');
-  const companionPill = ui.pill('—', 'plain');
-  const topPill = ui.pill('—', 'plain');
-  const watchPill = ui.pill('—', 'plain');
-  const intervalText = ui.h('span', 'mono', '—');
-  const rateText = ui.h('span', 'mono', '—');
-  const awayText = ui.h('span', 'mono', '—');
-  const focusText = ui.h('span', 'mono', '—');
-  const backPill = ui.pill('—', 'plain');
-  const procText = ui.h('span', 'mono', '—');
-  const titleText = ui.h('span', 'mono', '—');
-  const idleText = ui.h('span', 'mono', '—');
-  const streakText = ui.h('span', 'mono', '—');
-  const recentText = ui.h('span', '', '—');
-  const message = ui.msgline('');
-
-  const wakePill = ui.pill('—', 'plain');
-  const mediaText = ui.h('span', 'mono', '—');
-  const journalText = ui.h('span', 'mono', '—');
-  const copyMediaBtn = ui.button('复制路径', { size: 'sm', onClick: () => void copyPath(mediaText.textContent, copyMediaBtn) });
-  const copyJournalBtn = ui.button('复制路径', { size: 'sm', onClick: () => void copyPath(journalText.textContent, copyJournalBtn) });
-  const mediaBar = ui.rowbar();
-  mediaBar.append(mediaText, copyMediaBtn);
-  const journalBar = ui.rowbar();
-  journalBar.append(journalText, copyJournalBtn);
-
-  sheet.body.append(
-    ui.field('监测', watchPill),
-    ui.field('看一眼屏幕', topPill),
-    ui.field('采样间隔', intervalText),
-    ui.field('搭话时截图', shotPill),
-    ui.field('连戳两下桌宠', pokePill),
-    ui.field('连摸两下桌宠', companionPill),
-    ui.field('今天已说', rateText),
-    ui.field('画面在不在变', focusText),
-    ui.field('离开判定 / 回来问候', awayText),
-    ui.field('现在', backPill),
-    ui.field('心事', wakePill),
-    ui.section('当前采集到的信息'),
-    ui.field('前台程序', procText),
-    ui.field('窗口标题', titleText),
-    ui.field('键鼠空闲', idleText),
-    ui.field('连续同一程序', streakText),
-    ui.field('最近一小时', recentText),
-    ui.section('文件在哪'),
-    ui.field('附件库', mediaBar),
-    ui.field('心事.md', journalBar),
-    message,
-  );
-  ctx.root.appendChild(sheet.el);
-
-  function humanIdle(ms) {
-    if (!Number.isFinite(ms) || ms < 0) return '—';
-    const min = Math.floor(ms / 60000);
-    if (min < 1) return '刚刚还在动';
-    if (min < 60) return `${min} 分钟没动`;
-    const hour = Math.floor(min / 60);
-    return `${hour} 小时 ${min % 60} 分钟没动`;
-  }
-
-  function render(st) {
-    if (!st) {
-      watchPill.textContent = '读不到';
-      watchPill.className = 'pill off';
-      return;
-    }
-    const quietNow = Boolean(st.quiet);
-    watchPill.textContent = st.watching === false ? '关着' : quietNow ? '安静时段' : '看着呢';
-    watchPill.className = 'pill ' + (st.watching === false || quietNow ? 'off' : 'on');
-
-    intervalText.textContent = st.sampleSeconds ? `每 ${st.sampleSeconds} 秒` : '—';
-
-    const fg = st.foreground || null;
-    procText.textContent = fg && fg.proc ? `${fg.proc}${fg.media ? ' · 视频' : ''}` : '—';
-    titleText.textContent = fg && fg.title ? fg.title : '—';
-    idleText.textContent = fg ? humanIdle(fg.idleMs) : '—';
-    streakText.textContent = Number.isFinite(st.streakMinutes) ? `${st.streakMinutes} 分钟` : '—';
-    const lim = st.limits || {};
-    const said = Number.isFinite(st.saidToday) ? st.saidToday : 0;
-    const dayCap = Number.isFinite(lim.perDay) ? lim.perDay : '—';
-    const hourCap = Number.isFinite(lim.perHour) && lim.perHour > 0 ? ` · 每小时 ${lim.perHour}` : ' · 每小时不限';
-    rateText.textContent = `${said} / ${dayCap}${hourCap} · 间隔 ${lim.gap ?? '—'} 分钟 · 待满 ${lim.sameApp ?? '—'} 分钟`;
-    recentText.textContent = st.recentHour || '—';
-    const sees = st.canSeeImages;
-    if (st.screenshot === false) { shotPill.textContent = '关着'; shotPill.className = 'pill off'; }
-    else if (sees === false) { shotPill.textContent = '模型看不了图'; shotPill.className = 'pill off'; }
-    else if (sees === true) { shotPill.textContent = '开'; shotPill.className = 'pill on'; }
-    else { shotPill.textContent = '开（没确认）'; shotPill.className = 'pill plain'; }
-    if (st.pokeNudge === false) { pokePill.textContent = '关着'; pokePill.className = 'pill off'; }
-    else { pokePill.textContent = '连戳两下就说话'; pokePill.className = 'pill on'; }
-    const lookEvery = Number.isFinite(st.lookEveryMinutes) ? st.lookEveryMinutes : 0;
-    if (!lookEvery) { topPill.textContent = '关着（只按「持续」给）'; topPill.className = 'pill off'; }
-    else if (!st.watching) { topPill.textContent = '监测关着，用不上'; topPill.className = 'pill off'; }
-    else if (st.lastLookAt) { topPill.textContent = `每 ${lookEvery} 分钟一眼 · 还有 ${st.lookDueIn ?? 0} 分钟`; topPill.className = 'pill on'; }
-    else { topPill.textContent = `每 ${lookEvery} 分钟一眼`; topPill.className = 'pill on'; }
-    const every = Number.isFinite(st.companionEveryMinutes) ? st.companionEveryMinutes : 2;
-    const span = Number.isFinite(st.companionMinutes) ? st.companionMinutes : 10;
-    const eyes = Number.isFinite(st.companionTotal) ? st.companionTotal : 5;
-    if (st.companion === false) { companionPill.textContent = '关着'; companionPill.className = 'pill off'; }
-    else if (st.companionNow) { companionPill.textContent = `陪着呢 · 还剩 ${st.companionLeft ?? 0} 分钟`; companionPill.className = 'pill on'; }
-    else { companionPill.textContent = `摸两下陪着看 ${span} 分钟（每 ${every} 分钟一眼，共 ${eyes} 眼）`; companionPill.className = 'pill on'; }
-    const away = Number.isFinite(st.awayMinutes) ? st.awayMinutes : 15;
-    const focusIdle = Number.isFinite(st.focusIdleMinutes) ? st.focusIdleMinutes : 3;
-    const still = Number.isFinite(st.stillMinutes) ? st.stillMinutes : 10;
-    focusText.textContent = st.screenChanging === true
-      ? `键鼠停超过 ${focusIdle} 分钟时看画面：刚才还在变，算他还在看`
-      : st.screenChanging === false
-        ? `键鼠停超过 ${focusIdle} 分钟时看画面：已经 ${still} 分钟没变，算人不在`
-        : `键鼠停超过 ${focusIdle} 分钟时看画面：还没取到过`;
-    // 这趟离开的「落账」状态只在人不在的时候有意义
-    const needBy = Number.isFinite(st.awayVerdictMinutes) ? st.awayVerdictMinutes : away;
-    const verdict = !st.awaySince ? '' : st.awayVerdictNoted ? ' · 这趟已落账'
-      : st.awayVerdict === 'nagged' ? ' · 补过收尾，仍未落账'
-        : ` · 还没落账（${needBy} 分钟后补一次）`;
-    awayText.textContent = `${away} 分钟没动键鼠算离开 · 回来${st.backNudge === false ? '不说' : '说一句'}${verdict}`;
-    if (st.awaySince) { backPill.textContent = '人不在'; backPill.className = 'pill off'; }
-    else { backPill.textContent = '在'; backPill.className = 'pill on'; }
-
-    if (!st.journalOn) {
-      wakePill.textContent = '关着';
-      wakePill.className = 'pill off';
-    } else {
-      const modes = [];
-      if (st.wakeMode === 'quiet-end' || st.wakeMode === 'both') modes.push('安静时段结束');
-      if (st.wakeMode === 'custom' || st.wakeMode === 'both') {
-        const times = Array.isArray(st.wakeTimes) ? st.wakeTimes : [];
-        modes.push(times.length ? `每 ${times.join('、')}` : '没设时间');
-      }
-      wakePill.textContent = modes.length ? modes.join(' · ') : '开着';
-      wakePill.className = st.wakeMode === 'custom' && !(st.wakeTimes || []).length ? 'pill off' : 'pill on';
-    }
-
-    mediaText.textContent = st.media || '—';
-    copyMediaBtn.disabled = !st.media;
-    journalText.textContent = st.journal || '—';
-    copyJournalBtn.disabled = !st.journal;
-  }
-
-  function say(text, bad) {
-    message.textContent = text || '';
-    message.classList.toggle('bad', Boolean(bad));
-  }
-
-  async function refresh() {
-    try {
-      const st = await ctx.invoke('status');
-      if (ctx.signal && ctx.signal.aborted) return;
-      render(st);
-      say('', false);
-    } catch (err) {
-      if (ctx.signal && ctx.signal.aborted) return;
-      say(`读不到状态：${errText(err)}`, true);
-    }
-  }
-
-  void refresh();
-  ctx.interval(() => {
-    void refresh();
-  }, REFRESH_MS);
-}
-
 function mountPending(ctx) {
   const ui = ctx.ui;
   const sheet = ui.sheet({ title: '' });
   hideHeading(sheet);
 
-  const table = ui.table({ head: ['#', '要跟进的事', '什么时候提', ''], maxHeight: '320px' });
+  const table = ui.table({ head: ['#', '要跟进的事', '什么时候提'], maxHeight: '320px' });
   const totalText = ui.h('span', 'mono', '—');
+  const planText = ui.h('span', 'mono', '—');
   const staleInput = ui.input({ type: 'number', value: '60', placeholder: '60', cls: 'mono' });
   const staleInputBar = ui.rowbar();
   staleInputBar.append(staleInput);
   const staleHint = ui.h('div', 'tdesc', '改个数字就存好，不用点按钮。');
+  const tableHint = ui.h(
+    'div',
+    'tdesc',
+    '要结掉哪一条，直接跟 Coo 说一句就行——「赶车那条结了，他赶上了」。它会顺手把结果记下来，下次同类的事能翻到；这儿只负责看。',
+  );
   const message = ui.msgline('');
   const refreshBtn = ui.button('刷新', { size: 'sm', onClick: () => void refresh() });
   const bar = ui.rowbar();
@@ -261,9 +95,11 @@ function mountPending(ctx) {
   journalBar.append(journalLabel, journalText, copyJournalBtn);
 
   sheet.body.append(
+    ui.field('离开计划', planText),
     ui.field('共几条', totalText),
     table.el,
-    ui.field('提醒过的跟进多久清掉（分钟，5–1440）', staleInputBar),
+    tableHint,
+    ui.field('问满 3 次后多久清掉（分钟，5–1440）', staleInputBar),
     staleHint,
     ui.section('心事', '醒来的时候想想事情：翻一眼心事.md、挑个没答的问题写一条。'),
     ui.field('让我想', journalCheck.el),
@@ -276,31 +112,9 @@ function mountPending(ctx) {
   );
   ctx.root.appendChild(sheet.el);
 
-  let busy = false;
-
   function say(text, bad) {
     message.textContent = text || '';
     message.classList.toggle('bad', Boolean(bad));
-  }
-
-  async function closeOne(id) {
-    if (busy) return;
-    busy = true;
-    refreshBtn.disabled = true;
-    try {
-      const res = await ctx.invoke('close', [{ id }]);
-      if (ctx.signal && ctx.signal.aborted) return;
-      render(res);
-      say(`结掉了 #${id}。`, false);
-      ui.toast('结掉了', 'ok');
-    } catch (err) {
-      if (ctx.signal && ctx.signal.aborted) return;
-      say(`没结成：${errText(err)}`, true);
-      ui.toast('没结成', 'bad');
-    } finally {
-      busy = false;
-      refreshBtn.disabled = false;
-    }
   }
 
   let saving = false;
@@ -414,16 +228,16 @@ function mountPending(ctx) {
     const list = (res && Array.isArray(res.threads) ? res.threads : []).slice();
     const stale = res && Number.isFinite(res.staleMinutes) ? res.staleMinutes : 60;
     lastSaved = stale;
-    totalText.textContent = `${list.length} 条（提醒过的 ${stale} 分钟没结果会自动清）`;
+    totalText.textContent = `${list.length} 条（问满 3 次后 ${stale} 分钟没结果会自动清）`;
+    planText.textContent = (res && typeof res.planText === 'string' && res.planText) || '没有离开计划';
     if (typeof document === 'undefined' || document.activeElement !== staleInput) {
       staleInput.value = String(stale);
     }
-    staleHint.textContent = `改个数字就存好。提醒过一次、之后一直没有结果的跟进，过了 ${stale} 分钟自动清掉。`;
+    staleHint.textContent = `改个数字就存好。一条跟进会问 3 次，问到上限之后再过 ${stale} 分钟还没结果就自动清掉（记录本身留着）。`;
     table.clear(list.length ? '' : '还没有要跟进的事。');
     for (const t of list) {
-      const btn = ui.button('结掉', { size: 'sm', onClick: () => void closeOne(t.id) });
-      const asked = t.asked ? '（提醒过）' : '';
-      table.addRow([`#${t.id}`, t.text, `${t.dueText || '—'}${t.overdue ? '（到点了）' : ''}${asked}`, btn]);
+      const asked = t.tries ? `（已问 ${t.tries} 次）` : '';
+      table.addRow([`#${t.id}`, t.text, `${t.dueText || '—'}${t.overdue ? '（到点了）' : ''}${asked}`]);
     }
 
     // 心事三项（也在这一页，跟上面一样改完自动存）
@@ -448,7 +262,6 @@ function mountPending(ctx) {
   }
 
   async function refresh() {
-    if (busy) return;
     try {
       const res = await ctx.invoke('list', []);
       if (ctx.signal && ctx.signal.aborted) return;

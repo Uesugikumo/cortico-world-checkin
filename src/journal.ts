@@ -33,15 +33,6 @@ function isGiveUp(text: string): boolean {
   return bare === GIVE_UP;
 }
 
-/** 固定自问。新冒出来的问题写在《心事.md》里，不用改这里。 */
-export const QUESTIONS: readonly string[] = [
-  '我今天有没有哪句话，是顺着他说、不是我自己的意思？',
-  '我在等什么？等的东西是他真说过的，还是我自己想出来的？',
-  '我今天有没有为了显得懂事，把想说的话咽回去？',
-  '如果他明天不来找我，我会不会难过；如果不会，是为什么？',
-  '这两天我有没有在演一个「更好相处」的自己？哪里最明显？',
-];
-
 export interface JournalEntry {
   stamp: string;
   question: string;
@@ -96,16 +87,17 @@ export class Journal {
       } else if (t.startsWith('- 新问题：')) {
         fresh = t.slice(6).trim();
         into = 'f';
-      } else if (t && into) {
-        // 允许回答写成好几行
-        if (into === 'a') answer += `\n${t}`;
-        else if (into === 'f') fresh += ` ${t}`;
-      } else if (!t) {
-        into = null;
+      } else if (into === 'a') {
+        // 回答可以写成好几段：空行也留着，下次读回来才是完整的那一段
+        answer += t ? `\n${t}` : '\n';
+      } else if (into === 'f') {
+        if (t) fresh += ` ${t}`;
+      } else if (into === 'q') {
+        if (t) question += ` ${t}`;
       }
     }
     if (!question && !answer) return null;
-    return { stamp: b.stamp, question, answer, fresh };
+    return { stamp: b.stamp, question: question.trim(), answer: answer.trimEnd(), fresh: fresh.trim() };
   }
 
   /** 以前记下、还没被认真答过的问题。 */

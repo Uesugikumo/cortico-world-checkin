@@ -20,6 +20,10 @@
             "minimum": 1,
             "maximum": 10080,
             "description": "过多少分钟再来提；不给就两小时后"
+          },
+          "context": {
+            "type": "string",
+            "description": "当时他的原话或场景，一句。下次问的时候靠它才问得具体；已经写在 text 里了就不用重复填"
           }
         },
         "required": [
@@ -33,7 +37,7 @@
         "read"
       ],
       "summary": "看还有哪些挂着要跟进的事",
-      "description": "看现在还有哪些挂着要跟进的事，以及各自什么时候提。",
+      "description": "看现在还有哪些挂着要跟进的事、各自问过几次、什么时候再提；末尾附最近三条有结果的跟进。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -45,8 +49,8 @@
       "tags": [
         "write"
       ],
-      "summary": "把一条跟进标掉",
-      "description": "这件事有结果了、不用再问，标掉它。也可以用来放弃（他明显不想聊那件事）。",
+      "summary": "结掉一条跟进（唯一入口）",
+      "description": "这件事有结果了、不用再问，标掉它。也可以用来放弃（他明显不想聊那件事）。他说「那条结了」「别再问了」的时候也用它——这是结跟进的唯一入口，面板上没有按钮。text 写他随口说的那几个字就行，不要求跟原文一模一样，会挑最像的那条。有结果就把结果写进 result——下次遇到同类的事，靠它才知道上次是怎么收场的。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -58,6 +62,10 @@
           "text": {
             "type": "string",
             "description": "或者写这件事里的几个字，按原文找"
+          },
+          "result": {
+            "type": "string",
+            "description": "结果：他怎么说、事情怎么样了，一句。放弃的就写「没问出来」或「他不想聊」"
           }
         }
       }
@@ -81,7 +89,7 @@
         "read"
       ],
       "summary": "翻自己的心事本",
-      "description": "翻自己的《心事.md》：上一条写了什么、还有哪些问题没答，顺带列出待跟进的事。醒来的时候先看它，别每轮都翻。",
+      "description": "翻自己的《心事.md》：上一条写了什么、还有哪些问题没答，顺带列出待跟进的事和最近问出结果的跟进。醒来的时候先看它，别每轮都翻。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -116,6 +124,68 @@
           "answer"
         ]
       }
+    },
+    {
+      "name": "checkin_away",
+      "tags": [
+        "write"
+      ],
+      "summary": "记下离开计划",
+      "description": "他明确说要离开一阵、并给了时长（去上班、出去一趟、几小时后回来）时记下离开计划：这期间键鼠动不会被当成回来，也不会再问「人呢」。只说时长、没说去哪也要记。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10080,
+            "description": "大概多久回来（分钟）；12 小时填 720"
+          },
+          "reason": {
+            "type": "string",
+            "description": "去干什么，一句；可以空"
+          },
+          "remote": {
+            "type": "boolean",
+            "description": "他会不会远程操作这台电脑；只影响文案，不影响判定"
+          }
+        },
+        "required": [
+          "minutes"
+        ]
+      }
+    },
+    {
+      "name": "checkin_back",
+      "tags": [
+        "write"
+      ],
+      "summary": "结束离开 / 确认回来",
+      "description": "他说「我回来了」「提前回来了」，或者要取消离开计划时用：结束这一趟离开，推一条回来由头。没有离开计划但确实走开过一阵，也可以用来手动收尾。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "type": "string",
+            "description": "顺带记一句：怎么回来的、路上怎么样；可以空"
+          }
+        }
+      }
+    },
+    {
+      "name": "checkin_plan",
+      "tags": [
+        "read"
+      ],
+      "summary": "看离开计划",
+      "description": "看当前离开计划、这一趟问过没有、连续在场多久。他问「你记得我几点回来吗」、或者你拿不准该不该再问时用。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
     }
   ],
   "events": [
@@ -149,6 +219,13 @@
         "speak"
       ],
       "description": "醒来了：安静时段结束、或者到了你设的钟点。正文让它翻《心事.md》答一句、再看有没有应过没做的事。安静时段里或人不在时只写不出声。"
+    },
+    {
+      "type": "checkin.plan",
+      "tags": [
+        "speak"
+      ],
+      "description": "离开计划的提醒：计划还没到期但键鼠连续在场够久，问一句是不是提前回来了；或者计划到点还没确认回来，递一条可以说话的关心。安静时段顺延，每种只递一次。"
     }
   ],
   "prompts": [
@@ -156,7 +233,7 @@
       "key": "worlds.checkin.envPrompt",
       "title": "Where Are You 提示词",
       "role": "envPrompt",
-      "content": "# Where Are You 模块行为守则\n\n这个模块只决定一件事：你什么时候可以说一句。开口的默认出口是桌面气泡（说给 TA 本人听）。\n\n- 当前：本地时间 {{checkin.now}}，安静时段 {{checkin.quiet}}，{{checkin.watch}}，手上挂着 {{checkin.pending}} 条跟进。\n- 安静时段里不主动开口；TA 戳你、摸你不算你主动，可以应一句。\n- 这个模块的账只记在 `checkin_note`；`checkin_activity` 是查看用的，别每轮都念一遍。\n- 说话像旁边的人，别像监控：「这报错你磨了一个多小时了吧」✓；「检测到您已连续使用 120 分钟」✗。\n- 有具体想说的就说，说完就停；真没素材（截图也没看出什么、标题也读不出信息）才可以不吭声——沉默不是默认答案。\n- 截图系统自动带，看懂了照内容说，别逐字念；窗口标题可能涉及隐私，复述只说大意；别在回复里念一串进程名。\n- 这些信息绝不外发、不写进文件。\n"
+      "content": "# Where Are You 模块行为守则\n\n这个模块只决定一件事：你什么时候可以说一句。开口的默认出口是桌面气泡（说给 TA 本人听）。\n\n- 当前：本地时间 {{checkin.now}}，安静时段 {{checkin.quiet}}，{{checkin.watch}}，{{checkin.plan}}，手上挂着 {{checkin.pending}} 条跟进。\n- 他说要离开一阵、并给了时长（「去上班，12 小时后回来」「出去一趟，两小时」）→ 用 `checkin_away` 记成计划，不要只写 `checkin_note`。计划期间键鼠动可能是远程操作，**不代表他回来了**，别问「你回来了？」。\n- 计划还没到期、但他键鼠连续在场 {{checkin.presence}}，系统会问你「是不是提前回来了」；他说回来了，用 `checkin_back` 收尾。计划到点还没回来，系统会递一条关心——按你的人格问一句（想 ta 了、累不累），别质问「人呢」。\n- 没有计划、普通离开后回来：系统会递一条回来由头，直接按人格关心一句（下班累不累、路上怎么样），可以表现想 ta 了；这趟会继续保持 {{checkin.presence}} 在场才真正结束，期间再离开不会再问。\n- 这个模块的账只记在 `checkin_note`；`checkin_activity` 是查看用的，别每轮都念一遍。\n- 跟进会问三次：到点一次，没问出口就 90 分钟后再给一次，再没问出口就 3 小时后还有最后一次。所以某次没机会开口不用觉得错过；记的时候把当时他的原话写进 `context`，下次问才问得具体。\n- 有结果就用 `checkin_done` 标掉，并把结果写进 `result`（他怎么答的、事情怎么样了）。下次遇到同类的事，`checkin_list` 会把最近几条结果一起给你。面板上没有「结掉」按钮，这里是唯一出口：他说「那条结了」「别再问了」，照他说的那几个字填 `text` 就行，不用跟原文一样；拿不准是哪条它会回一份清单，别猜着结。\n- 醒来翻 `journal_read` 时，最近七天问出结果的跟进也会列出来。那些是**事实**，不是问题——要不要把它变成自己的一个问题由你决定，想不到就跳过，别为了用上而硬找。\n- 说话像旁边的人，别像监控：「这报错你磨了一个多小时了吧」✓；「检测到您已连续使用 120 分钟」✗。\n- 有具体想说的就说，说完就停；真没素材（截图也没看出什么、标题也读不出信息）才可以不吭声——沉默不是默认答案。\n- 截图系统自动带，看懂了照内容说，别逐字念；窗口标题可能涉及隐私，复述只说大意；别在回复里念一串进程名。\n- 前台信息不落盘；截图会交给当前模型看，并由框架按内容哈希存进附件库（可在控制台清理）。\n"
     }
   ]
 }

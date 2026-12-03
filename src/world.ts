@@ -7,9 +7,10 @@ import type { BlobInput, ToolDef, World, WorldHost, WorldLamp, WorldWebUiDecl } 
 import { briefTitle, isSelfApp, isWatchingVideo, sampleForeground, type Sample } from './activity.ts';
 import { checkinConfigGroups, type CheckinConfigSection } from './config.ts';
 import { capturePrint, captureScreen, changedRatio } from './shot.ts';
-import { Journal, MAX_WAKE_TIMES, QUESTIONS, WAKE_LOOKBACK_MS, WAKE_MIN_GAP_MS, journalFile } from './journal.ts';
+import { Journal, MAX_WAKE_TIMES, WAKE_LOOKBACK_MS, WAKE_MIN_GAP_MS, journalFile } from './journal.ts';
 import { QqRelay } from './relay.ts';
-import { ThreadStore, type Thread } from './store.ts';
+import { MAX_TRIES, ThreadStore, type Thread } from './store.ts';
+import { AwayStore, type AwayPlan } from './away.ts';
 import { text } from './strings.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
@@ -90,8 +91,23 @@ const COMPANION_EVERY_MIN = 2;
 const BACK_MIN_GAP_MS = 30 * 60_000;
 /** 离开超过这么久就不细说了（多半是睡了一觉/合盖） */
 const BACK_LONG_MS = 8 * 60 * 60_000;
-/** 一条跟进提醒过一次之后，最多再留这么久（用户要的「问完就自己清掉」） */
+/** 离开计划到期后最多再保留这么久，然后静默清掉计划（这趟仍算问过） */
+const PLAN_GRACE_MS = 2 * 60 * 60_000;
+/**
+ * 一次都没轮到的跟进最多留这么久（比如整夜都在安静时段，一次都没提）。
+ * 注意它跟「问过之后留多久」是两条线，别混：问过的那条按 tries 分档算。
+ */
 const STALE_UNASKED_MS = 3 * 24 * 60 * 60_000;
+/**
+ * 问过、但还没问够次数的那种，最多留这么久。
+ * 正常情况下退避会在 3 小时内把它捞回来，能走到这儿基本是宿主关了好几天。
+ */
+const STALE_MID_MS = 12 * 60 * 60_000;
+/**
+ * 「最近问出结果的跟进」往回看多久。
+ * 心事那边要的是「最近想到过什么」，三个月前的结果翻出来只会干扰。
+ */
+const JOURNAL_RESULT_WINDOW_MS = 7 * 24 * 60 * 60_000;
 /**
  * 递出「他走久了」之后过多久还没落账，就补一条「只记账、别开口」的收尾。
  * 这是「记账的时限」，跟「多久不动算离开」是两件事，所以固定 20 分钟、不进设置页。
@@ -123,6 +139,8 @@ export class CheckinWorld implements World {
 
   private readonly deps: Deps;
   private readonly store: ThreadStore;
+  /** 离开计划与「这一趟」的持久状态（远程输入会把一趟拆成很多次，靠它记住） */
+  private readonly away: AwayStore;
   /** 桌宠说的话抄一份到 QQ（只连本机 OneBot，见 relay.ts） */
   private readonly relay: QqRelay;
   /** 醒来时翻的心事本（《心事.md》放在数据目录里） */
@@ -167,6 +185,8 @@ export class CheckinWorld implements World {
   private awaySince: number | null = null;
   /** 上次说「回来啦」的时刻。 */
   private lastBackAt = 0;
+  /** 这一趟离开里，连续有输入从什么时候开始；null = 没有在回来 */
+  private presenceSince: number | null = null;
   /** 这一趟「人不在」有没有递过「他走久了」的由头（回来就复位）。 */
   private awayAsked = false;
   /** 这一趟离开的第一条推出去的时刻；null 表示没有待落账的由头。 */
@@ -175,6 +195,10 @@ export class CheckinWorld implements World {
   private lastNoteAt = 0;
   /** 收尾提醒只补一次，补过就置为 Infinity 的等价值（用 awayNagged 记）。 */
   private awayNagged = false;
+  /** 收尾提醒递出去的时刻；用来在模型一直不落账时往日志里留一句。 */
+  private awayNaggedAt = 0;
+  /** 「这趟离开没落账」只记一次，别每跳刷。 */
+  private awayNaggedLogged = false;
 
   /**
    * 「开关」面板管的字段（都是 true/false）。顺序就是面板上的顺序：
@@ -195,7 +219,12 @@ export class CheckinWorld implements World {
     this.deps = deps;
     mkdirSync(deps.dataDir, { recursive: true });
     this.store = new ThreadStore(join(deps.dataDir, 'threads.json'));
-    this.relay = new QqRelay(join(deps.dataDir, 'relay.json'), (m) => this.host?.log.warn(m));
+    this.away = new AwayStore(join(deps.dataDir, 'away.json'), (m) => this.host?.log.warn(m));
+    this.relay = new QqRelay(
+      join(deps.dataDir, 'relay.json'),
+      (m) => this.host?.log.warn(m),
+      (m) => this.host?.log.info(m),
+    );
     this.journal = new Journal(deps.dataDir, (m) => this.host?.log.warn(m));
   }
 
@@ -207,7 +236,10 @@ export class CheckinWorld implements World {
     return this.deps.timezone || 'Asia/Shanghai';
   }
 
-  /** 提醒过一次的跟进还能留多久（分钟 → 毫秒，夹在 5–1440）。 */
+  /**
+   * 一条跟进问满 `MAX_TRIES` 次之后，还留多久才放弃（分钟 → 毫秒，夹在 5–1440）。
+   * 只管「问够了」那一档；一次没轮到的、问过还没问够的，另有各自主的时限。
+   */
   private staleAskedMs(): number {
     const min = Math.round(Number(this.cfg.staleMinutes));
     const clamped = Number.isFinite(min) ? Math.min(1440, Math.max(5, min)) : 60;
@@ -291,6 +323,8 @@ export class CheckinWorld implements World {
         `他手停着不动、但屏幕上的东西一直在变的时候，人是在的（看书、看画、看片都这样）——` +
         `这种时候照样可以搭话，只是要就着屏幕上的内容说，别问「你在干嘛」「你还在吗」。` +
         `屏幕停住超过 ${STILL_WINDOW_MS / 60_000} 分钟以上，才当他真的不在。`,
+      'checkin.plan': this.planText(now),
+      'checkin.presence': `${this.presenceMinutes()} 分钟`,
     };
     // 0.1.7 及以前发布的是下划线名；这一版仍留别名，别人改过自己的 ENV_PROMPT 也不会渲染出裸的 {{…}}。
     // 计划 0.2.0 删掉——新写的模板一律用点号，下面这些别名不进 promptDocs.vars、也不出现在任何文档里。
@@ -310,7 +344,17 @@ export class CheckinWorld implements World {
   }
 
   tools(): ToolDef[] {
-    return [this.noteTool(), this.listTool(), this.doneTool(), this.activityTool(), this.journalReadTool(), this.journalAppendTool()];
+    return [
+      this.noteTool(),
+      this.listTool(),
+      this.doneTool(),
+      this.activityTool(),
+      this.journalReadTool(),
+      this.journalAppendTool(),
+      this.awayTool(),
+      this.backTool(),
+      this.planTool(),
+    ];
   }
 
   webUi(language: Language = 'zh'): WorldWebUiDecl {
@@ -412,6 +456,8 @@ export class CheckinWorld implements World {
             { name: 'checkin.quiet', description: zh ? '安静时段；这段时间里它不会主动搭话。' : 'Quiet hours; it never speaks up during this window.' },
             { name: 'checkin.pending', description: zh ? '还挂着的跟进条数。' : 'How many follow-ups are still open.' },
             { name: 'checkin.watch', description: zh ? '有没有在观察前台窗口。' : 'Whether foreground windows are being watched.' },
+            { name: 'checkin.plan', description: zh ? '当前离开计划：到几点、去干什么、会不会远程操作。' : 'Current away plan: until when, what for, and whether remote use is expected.' },
+            { name: 'checkin.presence', description: zh ? '有输入后要连续在场多久，才算这一趟结束或询问「提前回来了」。' : 'How long presence must last before the trip ends or it asks about an early return.' },
           ],
         },
       ],
@@ -434,6 +480,7 @@ export class CheckinWorld implements World {
         `挂着 ${this.store.pending().length} 条`,
     );
 
+    this.restoreAway();
     this.armTimers(host);
 
     // 桌宠关掉以后，这里的每一样活都没有落点了：说话靠它的气泡，连戳连摸靠它的事件，
@@ -522,7 +569,7 @@ export class CheckinWorld implements World {
     }
     // 连戳两下是打招呼，连摸两下是陪着看一会儿；两件都跟「要不要监测前台窗口」没关系，各有开关。
     // 也不受安静时段管：这两样是他自己上门来找的，不是扩展主动开的口。
-    if (this.cfg.pokeNudge || this.companionEnabled()) this.startPokeWatch(host);
+    this.syncPokeWatch(host);
   }
 
   private disarmTimers(): void {
@@ -550,6 +597,27 @@ export class CheckinWorld implements World {
     this.pokeTimer.unref?.();
     const what = [this.cfg.pokeNudge ? '连戳两下说话' : '', this.companionEnabled() ? '连摸两下陪着看' : ''].filter(Boolean);
     host.log.info(`checkin: 盯着桌宠的触碰（${what.join('、')}）`);
+  }
+
+  /** 按当前配置启停触碰轮询：两项都关就停表，否则幂等启动。 */
+  private syncPokeWatch(host: WorldHost | null = this.host): void {
+    if (!host || !this.petPresent) return;
+    if (this.cfg.pokeNudge === true || this.companionEnabled()) this.startPokeWatch(host);
+    else this.stopPokeWatch();
+  }
+
+  /**
+   * 停掉触碰轮询：两项都关了以后没必要每 2.5 秒查一次事件库。
+   * 游标清空，重开时从「现在」开始——停表期间攒下的戳不补发。
+   */
+  private stopPokeWatch(): void {
+    if (!this.pokeTimer) return;
+    clearInterval(this.pokeTimer);
+    this.pokeTimer = null;
+    this.pokeSeen = 0;
+    this.pokeSeenAt = 0;
+    this.pokeCursor = null;
+    this.host?.log.info('checkin: 连戳、连摸都关着，停下触碰轮询');
   }
 
   private async watchPoke(): Promise<void> {
@@ -582,6 +650,12 @@ export class CheckinWorld implements World {
       );
       const now = Date.now();
       if (touched.pets) this.notePets(touched.pets, now);
+      // 「连戳两下」关着就只处理摸：轮询可能因为「连摸」还开着，戳不能跟着生效。
+      if (this.cfg.pokeNudge !== true) {
+        this.pokeSeen = 0;
+        this.pokeSeenAt = 0;
+        return;
+      }
       if (!touched.pokes) return;
       const pokes = touched.pokes;
       // 合并窗口边缘可能拆成两条事件，所以也允许前后两次轮询凑够两下。
@@ -749,6 +823,53 @@ export class CheckinWorld implements World {
     return Math.max(1, Math.min(240, Math.round(Number(this.cfg.awayMinutes) || 15)));
   }
 
+  /** 有输入后要连续在场多久，才算这一趟结束 / 计划中问「提前回来了」，夹在 5–120 分钟。 */
+  private presenceMinutes(): number {
+    const n = Math.round(Number(this.cfg.presenceMinutes));
+    return Number.isFinite(n) ? Math.min(120, Math.max(5, n)) : 30;
+  }
+
+  private presenceMs(): number {
+    return this.presenceMinutes() * 60_000;
+  }
+
+  /** 计划还在管这段（含到期后的两小时宽限）。 */
+  private planInWindow(now: number): boolean {
+    const plan = this.away.plan();
+    return plan !== null && now < plan.until + PLAN_GRACE_MS;
+  }
+
+  /** 给面板和提示词看的一句话。 */
+  private planText(now: number): string {
+    const plan = this.away.plan();
+    if (!plan) return '没有离开计划';
+    const reason = plan.reason ? `（${plan.reason}）` : '';
+    if (now < plan.until) {
+      return `离开计划：到 ${this.clockText(plan.until)}${reason}${plan.remote ? '，会远程操作' : ''}`;
+    }
+    if (now < plan.until + PLAN_GRACE_MS) {
+      return `离开计划已到点（${this.clockText(plan.until)}）${reason}，等确认回来`;
+    }
+    return '没有离开计划';
+  }
+
+  /** 启动时把计划和这趟状态接回来：重启不该把已经问过的离开再问一遍。 */
+  private restoreAway(): void {
+    const now = Date.now();
+    const plan = this.away.plan();
+    const trip = this.away.trip();
+    if (plan && now < plan.until + PLAN_GRACE_MS) {
+      this.awaySince = plan.declaredAt;
+      this.awayAsked = true;
+      return;
+    }
+    if (plan) this.away.clearPlan();
+    if (trip) {
+      this.awaySince = trip.startedAt;
+      this.awayAsked = Boolean(trip.askedAt);
+    }
+  }
+
   /** 这次算「人不在」的 idle 阈值；看片时放宽一倍（捏着手柄不碰键鼠是常态）。 */
   private awayThreshold(sample: Sample): number {
     const base = this.awayMinutes() * 60_000;
@@ -798,28 +919,148 @@ export class CheckinWorld implements World {
   }
 
   /**
-   * 用一个采样判断走没走、回没回。采样间隔就是这套判定的计时精度：
-   * 一分钟采一次的话，离开和回来各可能差一分钟，所以文案里写「大约」。
+   * 用一个采样判断走没走、回没回。
+   *
+   * 关键不是「有没有输入」，而是「这一趟结束了没有」：
+   * - 计划期内，输入只算「可能有动静」，不结束这趟；
+   * - 没有计划时，第一次输入直接打招呼，但这趟要继续在场 `presenceMinutes` 才结束；
+   * - 中途又没输入，继续同一趟，不再问「去哪了」。
    */
   private async watchAway(sample: Sample, now: number): Promise<void> {
     const threshold = this.awayThreshold(sample);
-    if (sample.idleMs >= threshold) {
-      if (this.awaySince === null) this.awaySince = now - sample.idleMs;
-      await this.maybeAskAway(sample, now);
+    const hasInput = sample.idleMs < threshold;
+    const plan = this.away.plan();
+    const inPlan = this.planInWindow(now);
+
+    if (hasInput) {
+      if (inPlan && plan) {
+        this.notePresence(now);
+        // 计划还没到期时，连续在场够久就问一句「提前回来了？」
+        if (now < plan.until) await this.pushEarlyReturn(plan, now);
+        return;
+      }
+      const trip = this.away.trip();
+      if (!trip) return;
+      // 安静时段出来时 awaySince 被清过：这趟静默收尾，不补一句假的「回来啦」
+      if (this.awaySince === null) {
+        this.away.closeTrip(now);
+        this.awayAsked = false;
+        this.presenceSince = null;
+        return;
+      }
+      this.notePresence(now);
+      if (!trip.greetedAt) {
+        if (await this.pushBack(sample, now - this.awaySince, now)) this.away.markGreeted(now);
+      }
+      // 连续在场够久，这趟才真的结束；期间再离开不会再问
+      if (this.presenceSince !== null && now - this.presenceSince >= this.presenceMs()) {
+        this.endTrip(now);
+      }
       return;
     }
-    if (this.awaySince === null) return;
-    const awayMs = now - this.awaySince;
+
+    this.presenceSince = null;
+    if (this.awaySince === null) {
+      this.awaySince = now - sample.idleMs;
+      if (!this.away.trip()) this.away.startTrip(this.awaySince);
+      this.awayAsked = Boolean(this.away.trip()?.askedAt);
+    }
+    await this.maybeAskAway(sample, now);
+  }
+
+  private notePresence(now: number): void {
+    if (this.presenceSince === null) this.presenceSince = now;
+  }
+
+  /** 这趟结束：清掉「已经问过」，下一次离开可以重新问。 */
+  private endTrip(now: number): void {
+    this.away.closeTrip(now);
     this.awaySince = null;
+    this.presenceSince = null;
     this.awayAsked = false;
     this.awayAt = null;
     this.awayNagged = false;
-    if (awayMs < threshold) return;
-    if (!this.cfg.backNudge) return;
+    this.awayNaggedAt = 0;
+    this.awayNaggedLogged = false;
+  }
+
+  /**
+   * 计划还没到期，但连续在场够久：问一句「你提前回来了？」。
+   * 不直接当回来——远程操作也能让键鼠一直动。
+   */
+  private async pushEarlyReturn(plan: AwayPlan, now: number): Promise<boolean> {
+    if (plan.earlyAskedAt) return false;
+    if (now >= plan.until) return false;
+    if (this.inQuiet(now)) return false;
+    if (this.presenceSince === null || now - this.presenceSince < this.presenceMs()) return false;
+    const host = this.host;
+    if (!host) return false;
+    const until = this.clockText(plan.until);
+    const body =
+      `使用者说${plan.reason ? `去${plan.reason}` : '要离开'}，计划到 ${until}；` +
+      `可键鼠已经连续在场 ${this.presenceMinutes()} 分钟。他可能提前回来了，也可能在远程操作——` +
+      '先问一句「你提前回来了？」，别直接当他已经回来了；确认回来就用 `checkin_back`。';
+    try {
+      await host.pushEvent(
+        {
+          type: 'checkin.plan',
+          ts: new Date(now).toISOString(),
+          source: this.id,
+          text: body,
+          tags: ['speak'],
+          meta: { plan: 'early', until: new Date(plan.until).toISOString(), presenceMinutes: this.presenceMinutes() },
+        },
+        { trigger: 'flush' },
+      );
+      this.away.patchPlan({ earlyAskedAt: now });
+      return true;
+    } catch (err) {
+      host.log.warn(`checkin: 提前回来的询问没递出去：${msg(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * 计划到点还没确认回来：递一条可以说话的关心，只递一次；安静时段顺延。
+   * 超过两小时宽限还没有确认，就静默清掉计划（这趟仍然算问过）。
+   */
+  private async maybePlanExpiry(host: WorldHost, now: number): Promise<void> {
+    const plan = this.away.plan();
+    if (!plan) return;
+    if (now < plan.until) return;
+    const asked = Boolean(plan.expiryAskedAt || plan.earlyAskedAt);
+    if (asked) {
+      // 已经问过：过了宽限就静默清掉计划（这趟仍算问过）
+      if (now >= plan.until + PLAN_GRACE_MS) {
+        this.away.clearPlan();
+        this.awayAsked = Boolean(this.away.trip()?.askedAt);
+        this.awaySince = this.away.trip()?.startedAt ?? null;
+      }
+      return;
+    }
+    // 还没问过：安静时段先压着，出来再问；即便已过宽限也补这一次
     if (this.inQuiet(now)) return;
-    if (now - this.lastBackAt < BACK_MIN_GAP_MS) return;
-    this.lastBackAt = now;
-    await this.pushBack(sample, awayMs, now);
+    const reason = plan.reason ? `（${plan.reason}）` : '';
+    const body =
+      `离开计划到点了${reason}：原定 ${this.clockText(plan.until)} 回来，现在还没确认。` +
+      'ta 应该回来了吧——按你的人格和上下文关心地问一句（想 ta 了、累不累、路上怎么样），' +
+      '别质问「人呢」；他要是回来了，用 `checkin_back` 收个尾。';
+    try {
+      await host.pushEvent(
+        {
+          type: 'checkin.plan',
+          ts: new Date(now).toISOString(),
+          source: this.id,
+          text: body,
+          tags: ['speak'],
+          meta: { plan: 'expiry', until: new Date(plan.until).toISOString() },
+        },
+        { trigger: 'flush' },
+      );
+      this.away.patchPlan({ expiryAskedAt: now });
+    } catch (err) {
+      host.log.warn(`checkin: 到点的关心没递出去：${msg(err)}`);
+    }
   }
 
   /**
@@ -830,6 +1071,8 @@ export class CheckinWorld implements World {
   private async maybeAskAway(sample: Sample, now: number): Promise<void> {
     const host = this.host;
     if (!host) return;
+    if (this.planInWindow(now)) return;
+    if (this.presenceSince !== null) return;
     if (this.awayAsked) return;
     if (this.awaySince === null) return;
     const awayMs = now - this.awaySince;
@@ -838,6 +1081,8 @@ export class CheckinWorld implements World {
     this.awayAsked = true;
     this.awayAt = now;
     this.awayNagged = false;
+    this.awayNaggedAt = 0;
+    this.awayNaggedLogged = false;
     const minutes = Math.round(awayMs / 60_000);
     const spent = awayMs >= BACK_LONG_MS ? `大约 ${Math.round(minutes / 60)} 小时` : `大约 ${minutes} 分钟`;
     // 这时候屏幕上多半是锁屏，截了也没用，还白费 token，所以不带图。
@@ -869,6 +1114,7 @@ export class CheckinWorld implements World {
         },
         { trigger: 'flush' },
       );
+      this.away.markAsked(now);
     } catch (err) {
       this.awayAsked = false;
       host.log.warn(`checkin: 离开的由头没递出去：${msg(err)}`);
@@ -907,24 +1153,41 @@ export class CheckinWorld implements World {
         },
         { trigger: 'flush' },
       );
+      this.awayNaggedAt = now;
     } catch (err) {
       this.awayNagged = false;
       host.log.warn(`checkin: 落账提醒没递出去：${msg(err)}`);
     }
   }
 
+  /** 收尾提醒也递了、模型还是没落账：只在日志里留一句，之后这趟不再提。 */
+  private maybeLogAwayVerdict(host: WorldHost, now: number): void {
+    if (this.awayAt === null || !this.awayNagged || this.awayNaggedLogged) return;
+    if (this.lastNoteAt >= this.awayAt) return;
+    if (now - this.awayNaggedAt < AWAY_VERDICT_MIN * 60_000) return;
+    this.awayNaggedLogged = true;
+    host.log.info('checkin: 这趟离开没落账');
+  }
+
   /** 「你回来啦」：只在回来这一步说，走的时候不打扰。 */
-  private async pushBack(sample: Sample, awayMs: number, now: number): Promise<void> {
+  private async pushBack(sample: Sample, awayMs: number, now: number): Promise<boolean> {
     const host = this.host;
-    if (!host) return;
+    if (!host) return false;
+    if (this.cfg.backNudge !== true) return false;
+    if (this.inQuiet(now)) return false;
+    if (now - this.lastBackAt < BACK_MIN_GAP_MS) return false;
     const minutes = Math.round(awayMs / 60_000);
     const spent = awayMs >= BACK_LONG_MS ? `大约 ${Math.round(minutes / 60)} 小时` : `大约 ${minutes} 分钟`;
+    const plan = this.away.plan();
+    const planNote = plan
+      ? `计划本来是到 ${this.clockText(plan.until)}${plan.reason ? `（${plan.reason}）` : ''}。`
+      : '';
     const shot = await this.takeShot();
     const body =
-      `使用者刚离开了一会儿又回来了（${spent}）。` +
+      `使用者刚离开了一会儿又回来了（${spent}）。${planNote}` +
       `现在前台是「${sample.proc || '（不知道）'}」，窗口标题「${briefTitle(sample.title)}」。` +
       (shot ? '顺手截了一张图，你自己看。' : '') +
-      '回来一般是想接着干刚才的事；想打个招呼就说一句短的（一两行，比如「回来啦」），不想说就当没看见。' +
+      '按你的人格关心地问一句（下班回来累不累、路上怎么样），可以表现想 ta 了，别像播报。' +
       '要是你知道他这会儿本来应该在上课、自习或做某件具体的事（日程或课程表里查得到的话），可以顺口带一句。' +
       '这趟你只是猜的、或者根本没问到，回来就问一句「刚才去哪儿啦」——别替他编答案（比如「饭吃过了嘛」）。' +
       '走之前你要过一句「去哪了」并记在待跟进的，这会儿正好问结果，问到了就 `checkin_done` 结掉。';
@@ -941,8 +1204,11 @@ export class CheckinWorld implements World {
         },
         { trigger: 'flush' },
       );
+      this.lastBackAt = now;
+      return true;
     } catch (err) {
       host.log.warn(`checkin: 回来这句没说成：${msg(err)}`);
+      return false;
     }
   }
 
@@ -953,12 +1219,18 @@ export class CheckinWorld implements World {
     if (!host) return;
     // 桌宠不在时定时器已经摘了；这条是防「摘之前那一跳正好还在路上」
     if (!this.petPresent) return;
+    // 配置可能从设置页或面板改过：每跳把触碰轮询对齐一次，不必等重启
+    this.syncPokeWatch(host);
     const now = Date.now();
     const quiet = this.inQuiet(now);
     this.store.rollDay(this.dayKey(now));
 
-    // 提醒过还没结果的，留一阵就自己清掉；不然列表会一直挂着过去的事
-    const stale = this.store.sweep(now, this.staleAskedMs(), STALE_UNASKED_MS);
+    // 回收过期的跟进：一次没轮到的留 3 天，问过的按 tries 分档，问够了才放弃
+    const stale = this.store.sweep(now, {
+      exhaustedMs: this.staleAskedMs(),
+      midMs: STALE_MID_MS,
+      unaskedMs: STALE_UNASKED_MS,
+    });
     if (stale.length) {
       host.log.info(`checkin: 清掉 ${stale.length} 条过期的跟进`);
     }
@@ -971,7 +1243,7 @@ export class CheckinWorld implements World {
 
     // 到点的跟进：安静时段先不吵，等出来再说；人不在也先攒着，等他回来再提
     if (!quiet && this.awaySince === null) {
-      for (const th of this.store.due(now)) this.pushDue(host, th, now);
+      for (const th of this.store.due(now)) await this.pushDue(host, th, now);
     }
 
     // 醒来：安静时段结束那一次，或者自定义的钟点
@@ -985,6 +1257,9 @@ export class CheckinWorld implements World {
       }
     }
 
+    // 离开计划到点 / 宽限到期：需要看这一拍采样后的 presence
+    if (!quiet) await this.maybePlanExpiry(host, now);
+
     if (!quiet) await this.maybeLook(host, now);
 
     if (!quiet && now - this.lastEvalAt >= EVAL_MS) {
@@ -994,6 +1269,8 @@ export class CheckinWorld implements World {
 
     // 递过「他走久了」但一直没落账的，补一次收尾（只记账、不开口）
     if (!quiet) await this.nagAwayVerdict(now);
+    // 收尾也递了、还是不落账：只在日志里留一句，不打扰用户
+    if (!quiet) this.maybeLogAwayVerdict(host, now);
 
     // 陪伴不看安静时段：是他自己摸出来的，有内容就递。
     await this.tickCompanion(host, now);
@@ -1022,23 +1299,44 @@ export class CheckinWorld implements World {
    */
   private leaveQuiet(host: WorldHost): void {
     this.wasQuiet = false;
-    this.awaySince = null;
-    this.awayAsked = false;
+    const now = Date.now();
+    const plan = this.away.plan();
+    this.presenceSince = null;
     this.awayAt = null;
     this.awayNagged = false;
+    this.awayNaggedAt = 0;
+    this.awayNaggedLogged = false;
     this.lastSampleAt = 0;
-    // 触碰轮询整夜没停过，这里再挂一次是幂等的（startPokeWatch 自己有 guard）
-    if (this.cfg.pokeNudge || this.companionEnabled()) this.startPokeWatch(host);
+    if (plan && now < plan.until + PLAN_GRACE_MS) {
+      // 计划还在：整夜也算不在，不拿 quiet 这段空白去推
+      this.awaySince = plan.declaredAt;
+      this.awayAsked = true;
+    } else {
+      // 不把整趟作废：问过就保持问过，回来时不会补一句假的「回来啦」
+      this.awaySince = null;
+      this.awayAsked = Boolean(this.away.trip()?.askedAt);
+    }
+    // 触碰轮询按当前配置对齐：两项都关就停，开着就是幂等的
+    this.syncPokeWatch(host);
   }
 
-  private pushDue(host: WorldHost, thread: Thread, now: number): void {
-    if (!this.store.markAsked(thread.id, now)) return;
+  /**
+   * 递一条「这件事到点了」。
+   *
+   * 跟旧版的两处差别：
+   * 1. 记账（`ask`）放在**递成功之后**——宿主/网络出问题不该白白吃掉一次机会；
+   * 2. 带 `context` 和「第几次」，让模型知道上次没问出口，这次别又轻轻放过。
+   */
+  private async pushDue(host: WorldHost, thread: Thread, now: number): Promise<void> {
+    const nth = thread.tries > 0 ? `上次没问出口，这是第 ${thread.tries + 1} 次机会。` : '';
     const body =
-      `我自己记着的一件事到点了：${thread.text}。现在 ${this.clockText(now)}。` +
+      `我自己记着的一件事到点了：${thread.text}。` +
+      (thread.context ? `\n当时：${thread.context}` : '') +
+      `\n现在 ${this.clockText(now)}。${nth}` +
       '用平时的口吻顺带问一句（比如「快四点了，忙完了？」）。他这会儿可能正忙、或者刚说完话，' +
       '那就先别提，等闲下来再顺口说。';
-    void host
-      .pushEvent(
+    try {
+      await host.pushEvent(
         {
           type: 'checkin.due',
           ts: new Date(now).toISOString(),
@@ -1049,11 +1347,15 @@ export class CheckinWorld implements World {
             threadId: thread.id,
             dueAt: new Date(thread.dueAt).toISOString(),
             askedAt: new Date(now).toISOString(),
+            tries: thread.tries + 1,
           },
         },
         { trigger: 'flush' },
-      )
-      .catch((err) => host.log.warn(`checkin: 跟进没能送出去：${msg(err)}`));
+      );
+      this.store.ask(thread.id, now);
+    } catch (err) {
+      host.log.warn(`checkin: 跟进没能送出去：${msg(err)}`);
+    }
   }
 
   // ---------- 醒来 ----------
@@ -1135,7 +1437,7 @@ export class CheckinWorld implements World {
     return {
       name: 'journal_read',
       description:
-        '翻自己的《心事.md》：上一条写了什么、还有哪些问题没答，顺带列出待跟进的事。醒来的时候先看它，别每轮都翻。',
+        '翻自己的《心事.md》：上一条写了什么、还有哪些问题没答，顺带列出待跟进的事和最近问出结果的跟进。醒来的时候先看它，别每轮都翻。',
       tags: ['read'],
       parameters: { type: 'object', additionalProperties: false, properties: {} },
       handler: async () => {
@@ -1155,6 +1457,15 @@ export class CheckinWorld implements World {
         const pending = this.store.pending();
         if (pending.length) {
           parts.push(`待跟进：\n${pending.map((t) => `#${shortId(t.id)} ${t.text}`).join('\n')}`);
+        }
+        // 跟进问出来的结果：是事实，不是问题。要不要变成问题由它自己定，不硬塞
+        const done = this.store.recentDone(3, JOURNAL_RESULT_WINDOW_MS);
+        if (done.length) {
+          parts.push(
+            `最近问出结果的跟进（七天内）：\n${done.map((t) => `- ${t.text} → ${t.result}`).join('\n')}\n` +
+              '这些只是事实，不用复述。哪一条让你想到点什么——关于他、关于你自己、关于你们之间——' +
+              '可以把它变成一个自己的问题，写进今天那条的「新问题」里。想不到就跳过，别为了用上而硬找。',
+          );
         }
         return parts.join('\n\n');
       },
@@ -1526,6 +1837,7 @@ export class CheckinWorld implements World {
     if (method === 'save') {
       const opts = (args[0] ?? {}) as Record<string, unknown>;
       const patch: Record<string, unknown> = {};
+      const wasWatch = this.cfg.watchActivity === true;
       for (const key of keys) {
         if (opts[key] === undefined) continue;
         const on = opts[key] === true;
@@ -1533,6 +1845,17 @@ export class CheckinWorld implements World {
         patch[key] = on;
       }
       if (Object.keys(patch).length) this.deps.persist?.(patch);
+      // 监测重新打开：关着的那段时间不采样，away 账已经不能说明「刚离开」，清掉再重采
+      if (!wasWatch && this.cfg.watchActivity === true) {
+        this.awaySince = null;
+        this.awayAsked = false;
+        this.awayAt = null;
+        this.awayNagged = false;
+        this.awayNaggedAt = 0;
+        this.awayNaggedLogged = false;
+        this.lastSampleAt = 0;
+      }
+      this.syncPokeWatch();
     } else if (method !== 'list') {
       throw new Error(`不认识的方法：${method}`);
     }
@@ -1573,14 +1896,12 @@ export class CheckinWorld implements World {
         return { key, on: this.switchOn(key), status: this.switchStatus(key, p), locked: lock.locked, lockReason: lock.reason };
       }),
       info: { watch: watchInfo, look: lookInfo, companion: companionInfo },
-      paths: { media: String(p.media || ''), journal: String(p.journal || '') },
       stats: {
         clock: String(p.clock || ''),
         saidToday: Number(p.saidToday) || 0,
         saidLastHour: Number(p.saidLastHour) || 0,
         pending: Number(p.pending) || 0,
       },
-      alwaysWins: this.cfg.relayAlways === true,
     };
   }
 
@@ -1591,8 +1912,10 @@ export class CheckinWorld implements World {
       case 'watchActivity': {
         if (!this.host) return '扩展没在跑';
         if (!this.petPresent) return '桌宠没开，停着';
+        // 关着就是关着，不能因为正好在安静时段就报成「安静时段不采样」
+        if (this.cfg.watchActivity !== true) return '关着，只剩跟进';
         if (quiet) return `安静时段 ${this.cfg.quietFrom ?? ''}–${this.cfg.quietTo ?? ''}，不采样`;
-        return p.watching ? `每 ${p.sampleSeconds} 秒看一次` : '关着，只剩跟进';
+        return `每 ${p.sampleSeconds} 秒看一次`;
       }
       case 'lookEnabled': {
         // 监测关着时 lookEveryMinutes() 也回 0，所以这句要先说，否则会误报成「把间隔填成 0 了」
@@ -1620,8 +1943,13 @@ export class CheckinWorld implements World {
         if (this.cfg.backNudge !== true) return '关着';
         if (!this.cfg.watchActivity) return '看前台没开，认不出回来';
         return '回来打声招呼';
-      case 'relayAway':
-        return this.cfg.relayAlways === true ? '被「全程」盖住' : this.cfg.relayAway === true ? '离开后抄一份' : '不抄';
+      case 'relayAway': {
+        if (this.cfg.relayAlways === true) return '被「全程」盖住';
+        if (this.cfg.relayAway !== true) return '不抄';
+        // 离开是拿采样认的：监测关着就没有 away 判定，这一项永远不会触发
+        if (this.cfg.watchActivity !== true) return '抄，但监测关着，认不出离开';
+        return '离开后抄一份';
+      }
       case 'relayAlways':
         return this.cfg.relayAlways === true ? '全程都抄一份' : '不抄';
       default:
@@ -1649,19 +1977,15 @@ export class CheckinWorld implements World {
   }
 
   /**
-   * 「小本本」面板：列出还没结掉的事，也能直接结掉一条，
-   * 「提醒过之后多久自己清掉」和「心事」那三个开关也放在这里（都只影响这一栏）。
+   * 「小本本」面板：只读，列出还没结掉的事，外加「问满三次后多久清掉」和「心事」那三个开关
+   * （都只影响这一栏）。
+   *
+   * 面板上不再有「结掉」按钮：结一条跟进要带结果，而结果是一句话，点按钮点不出来。
+   * 这件事交给对话——他随口说一句「赶车那条结了，他赶上了」，模型用 `checkin_done` 记下来。
    */
   private async pendingPanel(method: string, args: unknown[]): Promise<Record<string, unknown>> {
     const now = Date.now();
-    if (method === 'close') {
-      const opts = (args[0] ?? {}) as { id?: unknown };
-      const id = typeof opts.id === 'string' ? opts.id.trim().replace(/^#/, '') : '';
-      if (!id) throw new Error('要结掉哪一条？给我编号。');
-      const hit = this.store.find({ id });
-      if (!hit) throw new Error(`没找到 #${id}（可能已经结掉了）。`);
-      this.store.close(hit.id, 'done');
-    } else if (method === 'save') {
+    if (method === 'save') {
       const opts = (args[0] ?? {}) as {
         staleMinutes?: unknown;
         journal?: unknown;
@@ -1705,7 +2029,8 @@ export class CheckinWorld implements World {
         dueAt: t.dueAt,
         dueText: this.dueText(t.dueAt),
         overdue: t.dueAt <= now,
-        asked: Boolean(t.askedAt),
+        tries: t.tries,
+        asked: t.tries > 0,
       }));
     return {
       total: threads.length,
@@ -1717,7 +2042,8 @@ export class CheckinWorld implements World {
       wakeTimes: parseWakeTimes(this.cfg.wakeTimes).map((x) => x.label),
       wakeTimesRaw: String(this.cfg.wakeTimes ?? ''),
       journal: journalFile(this.deps.dataDir),
-      media: join(this.deps.dataDir, 'media'),
+      planText: this.planText(now),
+      presenceMinutes: this.presenceMinutes(),
     };
   }
 
@@ -1783,6 +2109,12 @@ export class CheckinWorld implements World {
             maximum: 10080,
             description: '过多少分钟再来提；不给就两小时后',
           },
+          context: {
+            type: 'string',
+            description:
+              '当时他的原话或场景，一句。下次问的时候靠它才问得具体；' +
+              '已经写在 text 里了就不用重复填',
+          },
         },
         required: ['text'],
       },
@@ -1793,8 +2125,9 @@ export class CheckinWorld implements World {
           return `挂着的已经 ${MAX_PENDING} 条了，先清掉几条再记新的。`;
         }
         const minutes = clampInt(args.afterMinutes, 120, 1, 10080);
+        const context = typeof args.context === 'string' ? args.context.trim() : '';
         const dueAt = Date.now() + minutes * 60_000;
-        const thread = this.store.add(body, dueAt);
+        const thread = this.store.add(body, dueAt, context);
         // 「他走了这趟，模型有没有留下结论」就靠这个时间点判断
         this.lastNoteAt = Date.now();
         return `记下了（#${shortId(thread.id)}）：${body}。${this.dueText(dueAt)}`;
@@ -1805,15 +2138,35 @@ export class CheckinWorld implements World {
   private listTool(): ToolDef {
     return {
       name: 'checkin_list',
-      description: '看现在还有哪些挂着要跟进的事，以及各自什么时候提。',
+      description: '看现在还有哪些挂着要跟进的事、各自问过几次、什么时候再提；末尾附最近三条有结果的跟进。',
       tags: ['read'],
       parameters: { type: 'object', additionalProperties: false, properties: {} },
       handler: async () => {
         const list = this.store.pending();
-        if (!list.length) return '没有挂着的事。';
-        return list
-          .map((t) => `#${shortId(t.id)} ${t.text}（${t.askedAt ? '已经问过一次了' : this.dueText(t.dueAt)}）`)
-          .join('\n');
+        const parts: string[] = [];
+        if (list.length) {
+          parts.push(
+            list
+              .map((t) => {
+                const state =
+                  t.tries === 0
+                    ? this.dueText(t.dueAt)
+                    : t.tries >= MAX_TRIES
+                      ? `已问 ${t.tries} 次，不再提了`
+                      : `已问 ${t.tries} 次，还没结果，还会再提`;
+                return `#${shortId(t.id)} ${t.text}（${state}）`;
+              })
+              .join('\n'),
+          );
+        } else {
+          parts.push('没有挂着的事。');
+        }
+        // 最近有结果的几条：同类的事再发生时，靠它知道上次是怎么收场的
+        const done = this.store.recentDone(3);
+        if (done.length) {
+          parts.push(`最近有结果的：\n${done.map((t) => `- ${t.text} → ${t.result}`).join('\n')}`);
+        }
+        return parts.join('\n\n');
       },
     };
   }
@@ -1821,7 +2174,11 @@ export class CheckinWorld implements World {
   private doneTool(): ToolDef {
     return {
       name: 'checkin_done',
-      description: '这件事有结果了、不用再问，标掉它。也可以用来放弃（他明显不想聊那件事）。',
+      description:
+        '这件事有结果了、不用再问，标掉它。也可以用来放弃（他明显不想聊那件事）。' +
+        '他说「那条结了」「别再问了」的时候也用它——这是结跟进的唯一入口，面板上没有按钮。' +
+        'text 写他随口说的那几个字就行，不要求跟原文一模一样，会挑最像的那条。' +
+        '有结果就把结果写进 result——下次遇到同类的事，靠它才知道上次是怎么收场的。',
       tags: ['write'],
       parameters: {
         type: 'object',
@@ -1829,16 +2186,186 @@ export class CheckinWorld implements World {
         properties: {
           id: { type: 'string', description: '编号，写前几位就行' },
           text: { type: 'string', description: '或者写这件事里的几个字，按原文找' },
+          result: {
+            type: 'string',
+            description: '结果：他怎么说、事情怎么样了，一句。放弃的就写「没问出来」或「他不想聊」',
+          },
         },
       },
       handler: async (args) => {
-        const thread = this.store.find({
-          id: typeof args.id === 'string' ? args.id : undefined,
-          text: typeof args.text === 'string' ? args.text : undefined,
-        });
-        if (!thread) return '没找到对应的那条，可能已经清掉了。';
-        this.store.close(thread.id, 'done');
-        return `好，这条不提了：${thread.text}`;
+        const result = typeof args.result === 'string' ? args.result.trim() : '';
+        let thread: Thread | null = null;
+        const id = typeof args.id === 'string' ? args.id.trim().replace(/^#/, '') : '';
+        if (id) thread = this.store.find({ id });
+        if (!thread) {
+          const needle = typeof args.text === 'string' ? args.text.trim() : '';
+          if (!needle) {
+            const open = this.store.pending();
+            if (!open.length) return '现在没有挂着的事，不用结。';
+            return (
+              `要结哪一条？现在挂着 ${open.length} 条：\n` +
+              open.map((t) => `#${shortId(t.id)} ${t.text}`).join('\n')
+            );
+          }
+          const m = this.store.match(needle);
+          // 拿不准就别动手：结错是静默的，模型会以为办好了，那条跟进从此不会再提
+          if (!m.best) {
+            const open = this.store.pending();
+            if (!open.length) return `没找到「${needle}」对应的那条——现在也没有挂着的事了。`;
+            return (
+              `没对上哪一条，别猜着结。现在挂着这些：\n` +
+              open.map((t) => `#${shortId(t.id)} ${t.text}`).join('\n') +
+              '\n挑一条，用编号来。'
+            );
+          }
+          if (m.second && m.score < 0.6) {
+            return (
+              `「${needle}」有两条都像，我不确定是哪条：\n` +
+              `#${shortId(m.best.id)} ${m.best.text}\n` +
+              `#${shortId(m.second.id)} ${m.second.text}\n` +
+              '用编号说一条。'
+            );
+          }
+          thread = m.best;
+        }
+        this.store.close(thread.id, 'done', result);
+        return result
+          ? `好，这条不提了：${thread.text}（记下结果：${result}）。` +
+              '下次醒来翻心事的时候，如果这条让你想到什么，可以把它变成一个自己的问题——现在不用急着写。'
+          : `好，这条不提了：${thread.text}`;
+      },
+    };
+  }
+
+  /** 他明确说要离开一阵、并给了时长：记成计划，别让远程输入把这一趟拆散。 */
+  private awayTool(): ToolDef {
+    return {
+      name: 'checkin_away',
+      description:
+        '他明确说要离开一阵、并给了时长（去上班、出去一趟、几小时后回来）时记下离开计划：' +
+        '这期间键鼠动不会被当成回来，也不会再问「人呢」。只说时长、没说去哪也要记。',
+      tags: ['write'],
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          minutes: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 10080,
+            description: '大概多久回来（分钟）；12 小时填 720',
+          },
+          reason: { type: 'string', description: '去干什么，一句；可以空' },
+          remote: { type: 'boolean', description: '他会不会远程操作这台电脑；只影响文案，不影响判定' },
+        },
+        required: ['minutes'],
+      },
+      handler: async (args) => {
+        const minutes = clampInt(args.minutes, 120, 1, 10080);
+        const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+        const remote = args.remote === true;
+        const now = Date.now();
+        const until = now + minutes * 60_000;
+        if (this.away.plan()) this.host?.log.info('checkin: 离开计划被新的覆盖');
+        this.away.setPlan({ until, reason, remote, declaredAt: now });
+        this.away.startTrip(now, now);
+        this.awaySince = now;
+        this.presenceSince = null;
+        this.awayAsked = true;
+        this.awayAt = null;
+        this.awayNagged = false;
+        this.awayNaggedAt = 0;
+        this.awayNaggedLogged = false;
+        const span = minutes >= 60 ? `${Math.round((minutes / 60) * 10) / 10} 小时` : `${minutes} 分钟`;
+        return (
+          `记下了：${reason ? `去${reason}，` : ''}到 ${this.clockText(until)} 回来（约 ${span}）。` +
+          '这期间键鼠动不会当成你回来，也不会再问你去哪；提前回来说一声「我回来了」。'
+        );
+      },
+    };
+  }
+
+  /** 他说回来了 / 提前回来 / 计划取消：结束这趟离开，并留一句结果。 */
+  private backTool(): ToolDef {
+    return {
+      name: 'checkin_back',
+      description:
+        '他说「我回来了」「提前回来了」，或者要取消离开计划时用：结束这一趟离开，推一条回来由头。' +
+        '没有离开计划但确实走开过一阵，也可以用来手动收尾。',
+      tags: ['write'],
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          note: { type: 'string', description: '顺带记一句：怎么回来的、路上怎么样；可以空' },
+        },
+      },
+      handler: async (args) => {
+        const now = Date.now();
+        const plan = this.away.plan();
+        const trip = this.away.trip();
+        if (!plan && !trip) return '现在没有挂着的离开。';
+        const note = typeof args.note === 'string' ? args.note.trim() : '';
+        const until = plan?.until;
+        this.away.clearPlan();
+        this.away.closeTrip(now);
+        this.awaySince = null;
+        this.presenceSince = null;
+        this.awayAsked = false;
+        this.awayAt = null;
+        this.awayNagged = false;
+        this.awayNaggedAt = 0;
+        this.awayNaggedLogged = false;
+        this.lastBackAt = now;
+        const host = this.host;
+        if (host) {
+          const quiet = this.inQuiet(now);
+          const body =
+            `使用者说他回来了${note ? `（${note}）` : ''}。` +
+            (until ? `离开计划（原定 ${this.clockText(until)}）结束。` : '这趟离开结束。') +
+            '按你的人格关心一句就好，别追问行踪。';
+          try {
+            await host.pushEvent(
+              {
+                type: 'checkin.activity',
+                ts: new Date(now).toISOString(),
+                source: this.id,
+                text: body,
+                tags: quiet ? [] : ['speak'],
+                meta: { back: true, manual: true },
+              },
+              { trigger: 'flush' },
+            );
+          } catch (err) {
+            host.log.warn(`checkin: 回来由头没递出去：${msg(err)}`);
+          }
+        }
+        return until ? '好，计划结束了，这趟不再提。' : '好，这趟结束了。';
+      },
+    };
+  }
+
+  /** 看当前计划和这趟状态；他问「你记得我几点回来吗」时用。 */
+  private planTool(): ToolDef {
+    return {
+      name: 'checkin_plan',
+      description: '看当前离开计划、这一趟问过没有、连续在场多久。他问「你记得我几点回来吗」、或者你拿不准该不该再问时用。',
+      tags: ['read'],
+      parameters: { type: 'object', additionalProperties: false, properties: {} },
+      handler: async () => {
+        const now = Date.now();
+        const plan = this.away.plan();
+        const trip = this.away.trip();
+        const presence =
+          this.presenceSince === null ? '没有' : `${Math.round((now - this.presenceSince) / 60_000)} 分钟`;
+        return [
+          this.planText(now),
+          trip
+            ? `这趟离开从 ${this.clockText(trip.startedAt)} 开始，${trip.askedAt ? '已经问过' : '还没问'}` +
+              `${trip.greetedAt ? '，已经打过招呼' : ''}。`
+            : '现在没有进行中的一趟离开。',
+          `连续在场：${presence}（满 ${this.presenceMinutes()} 分钟${plan ? '会问是否提前回来' : '这趟结束'}）。`,
+        ].join('\n');
       },
     };
   }
@@ -1856,10 +2383,15 @@ export class CheckinWorld implements World {
   }
 
   private activityReport(): string {
-    if (!this.cfg.watchActivity) return '没在观察前台窗口（配置里关掉了）。';
-    const current = this.samples[this.samples.length - 1];
-    if (!current) return '还没采到，等一下再看。';
     const now = Date.now();
+    const plan = this.away.plan();
+    const planNote =
+      plan && now < plan.until + PLAN_GRACE_MS
+        ? `\n${this.planText(now)}；键鼠动可能是远程操作，别当成回来。`
+        : '';
+    if (!this.cfg.watchActivity) return `没在观察前台窗口（配置里关掉了）。${planNote}`;
+    const current = this.samples[this.samples.length - 1];
+    if (!current) return `还没采到，等一下再看。${planNote}`;
     const idleMs = current.idleMs + Math.max(0, now - current.at);
     const idle =
       idleMs < 60_000 ? '刚刚还在动' : `${Math.round(idleMs / 60_000)} 分钟没动键鼠`;
@@ -1873,6 +2405,7 @@ export class CheckinWorld implements World {
       lines.push(`连着 ${this.continuousMinutes()} 分钟没换过窗口。`);
       lines.push(`最近一小时：${this.recentSummary(now)}。`);
     }
+    if (planNote) lines.push(planNote.trim());
     return lines.join('\n');
   }
 

@@ -44,6 +44,8 @@ export const CHECKIN_DEFAULTS = {
   companionEveryMinutes: 2,
   /** 键鼠停了多久算「人不在」（分钟） */
   awayMinutes: 15,
+  /** 有输入后要连续在场多久，才算这一趟真的结束 / 计划中问「提前回来了」（分钟） */
+  presenceMinutes: 30,
   /** 人回来的时候说一句「你回来啦」 */
   backNudge: true,
   /** 提醒过一次的跟进，过多久还没结果就自己清掉（分钟） */
@@ -88,6 +90,7 @@ export interface CheckinConfigSection {
   companionMinutes: number;
   companionEveryMinutes: number;
   awayMinutes: number;
+  presenceMinutes: number;
   backNudge: boolean;
   staleMinutes: number;
   journal: boolean;
@@ -258,6 +261,15 @@ export function checkinConfigGroups(language: Language): ConfigGroup[] {
             'x-hot': true,
             'x-suffix': MINUTE,
             description: t.awayDescription,
+          },
+          'worlds.checkin.presenceMinutes': {
+            type: 'integer',
+            title: t.presenceTitle,
+            minimum: 5,
+            maximum: 120,
+            'x-hot': true,
+            'x-suffix': MINUTE,
+            description: t.presenceDescription,
           },
         },
       },

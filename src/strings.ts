@@ -65,14 +65,12 @@ export interface CheckinText {
   companionEveryDescription: string;
   awayTitle: string;
   awayDescription: string;
+  presenceTitle: string;
+  presenceDescription: string;
   backTitle: string;
   backDescription: string;
-  staleTitle: string;
-  staleDescription: string;
   promptDocTitle: string;
   promptDocDescription: string;
-  panelProbeTitle: string;
-  panelProbeDescription: string;
   panelPendingTitle: string;
   panelPendingDescription: string;
   panelSwitchesTitle: string;
@@ -119,7 +117,7 @@ const ZH: CheckinText = {
   groupLimitTitle: '限制',
   groupLimitDescription: '两条之间隔多久、一小时和一天最多几条、哪段时间闭嘴。',
   watchTitle: '监测',
-  watchDescription: '状态页的「监测」就是它：隔一段时间记一下前台是哪个程序（只看进程名和窗口标题，不落盘）。关掉就只做跟进；「看一眼屏幕」和「欢迎回来」都靠它认人，一起停。',
+  watchDescription: '面板「开关」页的「监测」就是它：隔一段时间记一下前台是哪个程序（只看进程名和窗口标题，不落盘）。关掉就只做跟进；「看一眼屏幕」和「欢迎回来」都靠它认人，一起停。',
   quietFromTitle: '安静从',
   quietFromDescription: '本地时间 HH:MM，这段时间不搭话（到点的跟进也会等你回来再提）。',
   quietToTitle: '安静到',
@@ -133,7 +131,7 @@ const ZH: CheckinText = {
   softGapTitle: '两条之间至少隔',
   softGapDescription: '被无视会自动翻倍，最多八倍。0 = 不设间隔，但退避仍按 5 分钟起算。',
   softPerHourTitle: '每小时最多',
-  softPerHourDescription: '只在真的开口时计数，沉默不算。0 = 不限。',
+  softPerHourDescription: '按它递出的由头计数（模型没开口也算一条），不是按气泡数。0 = 不限。',
   softPerDayTitle: '一天最多',
   softPerDayDescription: '包含每小时那条限制，两个都满足才会开口。0 = 不限。',
   sampleTitle: '间隔',
@@ -157,20 +155,18 @@ const ZH: CheckinText = {
   companionEveryDescription: '陪伴期间每隔多久递一眼你的屏幕。填得不小于总时长时就只看一眼。',
   awayTitle: '多久不动算离开',
   awayDescription: '键鼠停这么久就算走开了，这段时间不搭话；回来时再开口。看视频的时候按两倍算。',
+  presenceTitle: '连续在场',
+  presenceDescription: '有输入后要连续在场这么久，才算这一趟真的结束；声明了离开计划时，也要连续在场这么久才会问「提前回来了？」。5–120 分钟。',
   backTitle: '回来说一句',
   backDescription: '你走开过一阵子又回来，它可以说一句「回来啦」。半小时内最多一次，安静时段不说。它靠「监测」认人：监测关着就认不出你回来了，这一项用不上（开关置灰）。',
-  staleTitle: '提醒过的跟进多久清掉',
-  staleDescription: '一条跟进提醒过一次、之后一直没有结果，过了这么久就自己从列表里清掉（5–1440）。从来没提醒到的保留三天。',
   promptDocTitle: 'Where Are You 提示词',
   promptDocDescription: '告诉模型什么时候该开口、什么时候闭嘴。',
-  panelProbeTitle: '状态',
-  panelProbeDescription: '它现在看到的画面、采样间隔、今天说了几条，都在这页；整页只读。',
   panelSwitchesTitle: '开关',
   panelSwitchesDescription:
     '拨一下就生效，不用点保存：一行一个开关，右边写着它现在的状态。监测、看一眼、截图、连戳两下、连摸两下、欢迎回来、离开时转 QQ、全程转 QQ；和设置页是同一份配置，两边改都算。',
   panelPendingTitle: '小本本',
   panelPendingDescription:
-    '它记着以后要回头问的事：到点会自己提，这里可以先看，也可以直接结掉。提醒过一次、之后一直没有结果的会自动清掉。底下的「心事」那三项决定它醒来时写不写、什么时候写，最底下是心事.md 的路径。',
+    '它记着以后要回头问的事：到点会自己提，最多问三次。这里只负责看——要结一条、记下结果，直接跟 Coo 说一句。底下的「心事」那三项决定它醒来时写不写、什么时候写，最底下是心事.md 的路径。',
   groupRelayTitle: '转 QQ',
   groupRelayDescription:
     '桌宠冒出来的话，抄一份发到你 QQ 上。读的是桌宠自己记的对话，不经过模型的工具调用，所以它绕不开。只连本机，不出网。',
@@ -214,7 +210,7 @@ const EN: CheckinText = {
   groupLimitTitle: 'Limits',
   groupLimitDescription: 'The gap between check-ins, hourly and daily caps, and when to stay quiet.',
   watchTitle: 'Monitoring',
-  watchDescription: 'The row called Monitoring on the Status panel: it occasionally records which process is in front (process name and window title only — nothing written to disk or sent anywhere). Turn off to keep follow-ups only; scheduled glances and the welcome-back line both rely on it to know you, so they stop too.',
+  watchDescription: 'The Monitoring switch on the Toggles panel: it occasionally records which process is in front (process name and window title only — nothing written to disk or sent anywhere). Turn off to keep follow-ups only; scheduled glances and the welcome-back line both rely on it to know you, so they stop too.',
   quietFromTitle: 'Quiet from',
   quietFromDescription: 'Local time HH:MM. No small talk during this window (due follow-ups wait until you are back).',
   quietToTitle: 'Quiet to',
@@ -228,7 +224,7 @@ const EN: CheckinText = {
   softGapTitle: 'Gap between check-ins',
   softGapDescription: 'Doubles when ignored, up to eight times. 0 = no minimum gap (backoff still starts from 5 minutes).',
   softPerHourTitle: 'Max per hour',
-  softPerHourDescription: 'Only counts times it actually spoke; silence does not count. 0 = unlimited.',
+  softPerHourDescription: 'Counts cues handed to the model, not bubbles actually spoken. 0 = unlimited.',
   softPerDayTitle: 'Max per day',
   softPerDayDescription: 'Applies on top of the hourly cap; both must allow it. 0 = unlimited.',
   sampleTitle: 'Interval',
@@ -252,19 +248,17 @@ const EN: CheckinText = {
   companionEveryDescription: 'How often a glance arrives while looking along. If it is not shorter than the total, you only get one look.',
   awayTitle: 'Away after',
   awayDescription: 'This long without keyboard or mouse counts as away: it stays quiet, and says hello when you come back. Doubled while a video is playing.',
+  presenceTitle: 'Stay for',
+  presenceDescription: 'After input resumes, stay present this long before the trip really ends; while an away plan is active, it waits this long before asking whether you came back early. 5-120 minutes.',
   backTitle: 'Greet me when I am back',
   backDescription: 'May say a line when you return after being away. At most once every half hour, never in quiet hours. It relies on Monitoring to notice you: with Monitoring off it cannot tell you are back, so the switch goes grey.',
-  staleTitle: 'Auto-clear asked follow-ups',
-  staleDescription: 'A follow-up that was raised once and never resolved is dropped from the list after this long (5-1440). Never-raised ones are kept for three days.',
   promptDocTitle: 'Where Are You prompt',
   promptDocDescription: 'Tells the model when to speak up and when to stay silent.',
-  panelProbeTitle: 'Status',
-  panelProbeDescription: 'What it sees right now, the sampling interval, and how much it has said today — read only.',
   panelSwitchesTitle: 'Toggles',
   panelSwitchesDescription:
     'Flip one and it applies at once — no save button: one switch per row, with its current state on the right. Monitoring, timed glance, screenshots, double poke, double touch, back greeting, QQ mirror. Same config as the settings page.',
   panelPendingTitle: 'Notebook',
-  panelPendingDescription: 'Things it means to ask you about later: raised when due. See them here, or close them now. One that was raised once and never resolved clears itself after a while. The journal controls at the bottom decide whether and when it thinks things over; the .md path is at the very bottom.',
+  panelPendingDescription: 'Things it means to ask you about later: raised when due, up to three times. This page is read-only — to close one and record the result, just tell Coo. The journal controls at the bottom decide whether and when it thinks things over; the .md path is at the very bottom.',
   groupRelayTitle: 'Forward to QQ',
   groupRelayDescription:
     'Copies what the pet says over to your QQ. It reads the pet own chat log instead of tool calls, so going around the tools still lands here. Local only.',
